@@ -1,0 +1,665 @@
+package com.example.ui.screens
+
+import android.app.Application
+import android.content.Context
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.auth.GoogleSignInHelper
+import com.example.config.PlatformDetails
+import com.example.config.PlatformInfo
+import com.example.data.CheckState
+import com.example.data.FoundationStatusSnapshot
+import com.example.data.HealthRepository
+import com.example.data.ServiceCheckStatus
+import com.example.data.local.AccountRepository
+import com.example.data.local.SecurityRepository
+import com.example.data.local.SessionStore
+import com.example.data.model.DeviceSessionItem
+import com.example.data.model.PasskeyItem
+import com.example.data.model.PendingSignupVerification
+import com.example.data.model.PendingTwoStepChallenge
+import com.example.data.model.SavedLoginHint
+import com.example.data.model.SecurityAlertItem
+import com.example.data.model.SocialHandleItem
+import com.example.data.model.TwoStepState
+import com.example.data.model.UserAccount
+import com.example.data.model.UserProfile
+import com.example.data.model.WarningItem
+import com.example.data.model.defaultSocialHandles
+import com.example.security.CryptoUtils
+import com.example.ui.components.ToastMessage
+import com.example.ui.components.ToastTone
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class FoundationUiState(
+    val showSplash: Boolean = true,
+    val isDarkTheme: Boolean = true,
+    val languageCode: String = "en",
+    val selectedTab: LiveConnectTab = LiveConnectTab.Messages,
+    val showStatusSheet: Boolean = false,
+    val showSkeletonPreview: Boolean = false,
+    val isCheckingStatus: Boolean = false,
+    val status: FoundationStatusSnapshot = FoundationStatusSnapshot(
+        sqlite = ServiceCheckStatus("sqlite", "Local SQLite (liveconnect.db)", "Initializing…", CheckState.Checking),
+        firestore = ServiceCheckStatus("firestore", "Cloud Firestore (Named DB)", "Initializing…", CheckState.Checking),
+        backendApi = ServiceCheckStatus("api", "Backend API (/api/health)", "Initializing…", CheckState.Checking)
+    ),
+    val platform: PlatformDetails = PlatformDetails(),
+    val toast: ToastMessage? = null,
+
+    // Part 2: Auth, Onboarding, Profile, Security & Settings
+    val currentUser: UserAccount? = null,
+    val currentProfile: UserProfile? = null,
+    val currentToken: String? = null,
+    val isAuthBusy: Boolean = false,
+    val authError: String? = null,
+    val pendingVerification: PendingSignupVerification? = null,
+    val pendingTwoStep: PendingTwoStepChallenge? = null,
+    val savedLoginHint: SavedLoginHint? = null,
+    val socialHandles: List<SocialHandleItem> = defaultSocialHandles(),
+    val devices: List<DeviceSessionItem> = emptyList(),
+    val securityAlerts: List<SecurityAlertItem> = emptyList(),
+    val passkeys: List<PasskeyItem> = emptyList(),
+    val twoStep: TwoStepState = TwoStepState(),
+    val warnings: List<WarningItem> = emptyList(),
+    val generatedBackupCodesOnce: List<String>? = null,
+    val pendingTotpSecret: String? = null,
+    val showLanguagePicker: Boolean = false,
+    val showSettings: Boolean = false,
+    val showEditProfile: Boolean = false
+)
+
+class FoundationViewModel(
+    application: Application
+) : AndroidViewModel(application) {
+
+    private val sessionStore = SessionStore(application)
+    val accountRepo = AccountRepository(application)
+    val securityRepo = SecurityRepository(application)
+
+    private var currentBearerToken: String? = null
+    private val healthRepository = HealthRepository(
+        context = application,
+        tokenProvider = { currentBearerToken }
+    )
+
+    private val _uiState = MutableStateFlow(
+        FoundationUiState(platform = PlatformInfo.details(application))
+    )
+    val uiState: StateFlow<FoundationUiState> = _uiState.asStateFlow()
+
+    private var toastJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            val dark = sessionStore.isDarkTheme.first()
+            val lang = sessionStore.languageCode.first()
+            val token = sessionStore.bearerToken.first()
+            val savedHint = sessionStore.savedLoginHint.first()
+            currentBearerToken = token
+
+            val restoredUser = accountRepo.getSessionUser(token)
+            val restoredProfile = restoredUser?.let { accountRepo.getProfileById(it.id) }
+
+            _uiState.update {
+                it.copy(
+                    isDarkTheme = dark,
+                    languageCode = lang,
+                    currentToken = if (restoredUser != null) token else null,
+                    currentUser = restoredUser,
+                    currentProfile = restoredProfile,
+                    savedLoginHint = savedHint
+                )
+            }
+            if (restoredUser != null) {
+                refreshUserData(restoredUser.id, token)
+            }
+        }
+
+        viewModelScope.launch {
+            val start = System.currentTimeMillis()
+            refreshFoundationChecks(showToast = false)
+            val remaining = (900L - (System.currentTimeMillis() - start)).coerceAtLeast(0L)
+            if (remaining > 0L) delay(remaining)
+            _uiState.update { it.copy(showSplash = false) }
+        }
+    }
+
+    private suspend fun refreshUserData(userId: String, token: String?) {
+        val profile = accountRepo.getProfileById(userId)
+        val user = accountRepo.getUserById(userId)
+        val handles = accountRepo.getSocialHandles(userId)
+        val devices = accountRepo.listDevices(userId, token)
+        val alerts = securityRepo.listAlerts(userId)
+        val passkeys = securityRepo.listPasskeys(userId)
+        val twoStep = securityRepo.getTwoStepState(userId)
+        val warnings = accountRepo.listWarnings(userId)
+        _uiState.update {
+            it.copy(
+                currentUser = user ?: it.currentUser,
+                currentProfile = profile ?: it.currentProfile,
+                socialHandles = handles,
+                devices = devices,
+                securityAlerts = alerts,
+                passkeys = passkeys,
+                twoStep = twoStep,
+                warnings = warnings
+            )
+        }
+    }
+
+    fun selectTab(tab: LiveConnectTab) {
+        _uiState.update { it.copy(selectedTab = tab, showSkeletonPreview = false) }
+    }
+
+    fun toggleTheme() {
+        val nextDark = !_uiState.value.isDarkTheme
+        _uiState.update { it.copy(isDarkTheme = nextDark) }
+        viewModelScope.launch { sessionStore.setDarkTheme(nextDark) }
+        showToast(if (nextDark) "Switched to Dark theme" else "Switched to Light theme", ToastTone.Info)
+    }
+
+    fun setLanguage(code: String) {
+        _uiState.update { it.copy(languageCode = code, showLanguagePicker = false) }
+        viewModelScope.launch { sessionStore.setLanguageCode(code) }
+        showToast("Language updated", ToastTone.Success)
+    }
+
+    fun openLanguagePicker() { _uiState.update { it.copy(showLanguagePicker = true) } }
+    fun closeLanguagePicker() { _uiState.update { it.copy(showLanguagePicker = false) } }
+    fun openStatusSheet() { _uiState.update { it.copy(showStatusSheet = true) } }
+    fun closeStatusSheet() { _uiState.update { it.copy(showStatusSheet = false) } }
+    fun openSettings() { _uiState.update { it.copy(showSettings = true) } }
+    fun closeSettings() { _uiState.update { it.copy(showSettings = false) } }
+    fun openEditProfile() { _uiState.update { it.copy(showEditProfile = true) } }
+    fun closeEditProfile() { _uiState.update { it.copy(showEditProfile = false) } }
+    fun clearAuthError() { _uiState.update { it.copy(authError = null) } }
+    fun cancelVerification() { _uiState.update { it.copy(pendingVerification = null, authError = null) } }
+    fun cancelTwoStepChallenge() { _uiState.update { it.copy(pendingTwoStep = null, authError = null) } }
+    fun dismissBackupCodesDialog() { _uiState.update { it.copy(generatedBackupCodesOnce = null) } }
+
+    fun toggleSkeletonPreview() {
+        _uiState.update { it.copy(showSkeletonPreview = !it.showSkeletonPreview) }
+    }
+
+    // --- Auth Actions ---
+
+    fun startSignup(email: String, password: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthBusy = true, authError = null) }
+            val result = accountRepo.startEmailSignupVerification(email, password)
+            result.fold(
+                onSuccess = { pending ->
+                    _uiState.update { it.copy(isAuthBusy = false, pendingVerification = pending) }
+                    val msg = if (pending.mode.name == "Link") {
+                        "Daily OTP limit reached — switched to email link verification."
+                    } else {
+                        "6-digit verification code requested for ${pending.email}"
+                    }
+                    showToast(msg, ToastTone.Info)
+                },
+                onFailure = { e ->
+                    _uiState.update { it.copy(isAuthBusy = false, authError = e.message) }
+                }
+            )
+        }
+    }
+
+    fun resendSignupVerification() {
+        val pending = _uiState.value.pendingVerification ?: return
+        startSignup(pending.email, pending.password)
+    }
+
+    fun completeSignupVerification(code: String) {
+        val pending = _uiState.value.pendingVerification ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthBusy = true, authError = null) }
+            val res = accountRepo.verifySignupCodeAndCreateAccount(pending, code)
+            res.fold(
+                onSuccess = { (user, token) ->
+                    activateSession(user, token, isNewDevice = false)
+                    _uiState.update { it.copy(isAuthBusy = false, pendingVerification = null) }
+                    showToast("Email verified! Complete your profile to continue.", ToastTone.Success)
+                },
+                onFailure = { e ->
+                    _uiState.update { it.copy(isAuthBusy = false, authError = e.message) }
+                }
+            )
+        }
+    }
+
+    fun loginWithPassword(identifier: String, password: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthBusy = true, authError = null) }
+            val res = accountRepo.loginWithIdentifier(identifier, password)
+            res.fold(
+                onSuccess = { (user, token) ->
+                    val ts = securityRepo.getTwoStepState(user.id)
+                    if (ts.enabled) {
+                        _uiState.update {
+                            it.copy(
+                                isAuthBusy = false,
+                                pendingTwoStep = PendingTwoStepChallenge(
+                                    userId = user.id,
+                                    email = user.email,
+                                    method = ts.method,
+                                    provider = user.provider
+                                )
+                            )
+                        }
+                    } else {
+                        activateSession(user, token, isNewDevice = true)
+                        _uiState.update { it.copy(isAuthBusy = false) }
+                        showToast("Signed in successfully", ToastTone.Success)
+                    }
+                },
+                onFailure = { e ->
+                    _uiState.update { it.copy(isAuthBusy = false, authError = e.message) }
+                }
+            )
+        }
+    }
+
+    fun continueWithGoogle(activityContext: Context) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthBusy = true, authError = null) }
+            val gRes = GoogleSignInHelper.signInWithGoogle(activityContext)
+            gRes.fold(
+                onSuccess = { profile ->
+                    val accRes = accountRepo.upsertGoogleAccount(
+                        uid = profile.uid,
+                        email = profile.email,
+                        displayName = profile.displayName,
+                        avatarUrl = profile.photoUrl
+                    )
+                    accRes.fold(
+                        onSuccess = { (user, token) ->
+                            val ts = securityRepo.getTwoStepState(user.id)
+                            if (ts.enabled) {
+                                _uiState.update {
+                                    it.copy(
+                                        isAuthBusy = false,
+                                        pendingTwoStep = PendingTwoStepChallenge(
+                                            userId = user.id,
+                                            email = user.email,
+                                            method = ts.method,
+                                            provider = "google"
+                                        )
+                                    )
+                                }
+                            } else {
+                                activateSession(user, token, isNewDevice = true)
+                                _uiState.update { it.copy(isAuthBusy = false) }
+                                showToast("Signed in with Google", ToastTone.Success)
+                            }
+                        },
+                        onFailure = { e ->
+                            _uiState.update { it.copy(isAuthBusy = false, authError = e.message) }
+                        }
+                    )
+                },
+                onFailure = { e ->
+                    _uiState.update { it.copy(isAuthBusy = false, authError = e.message) }
+                }
+            )
+        }
+    }
+
+    fun verifyTwoStepLogin(codeOrPassword: String, useBackupCode: Boolean = false) {
+        val challenge = _uiState.value.pendingTwoStep ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthBusy = true, authError = null) }
+            val ok = if (useBackupCode) {
+                securityRepo.consumeBackupCode(challenge.userId, codeOrPassword)
+            } else {
+                when (challenge.method) {
+                    "password" -> accountRepo.verifyCurrentPassword(challenge.userId, codeOrPassword)
+                    "totp" -> securityRepo.verifyTotpForUser(challenge.userId, codeOrPassword)
+                    else -> codeOrPassword.filter { it.isDigit() }.length == 6
+                }
+            }
+            if (!ok) {
+                _uiState.update { it.copy(isAuthBusy = false, authError = "Verification failed. Check your code or try a backup code.") }
+                return@launch
+            }
+            val user = accountRepo.getUserById(challenge.userId)
+            if (user != null) {
+                val token = accountRepo.createSession(user.id)
+                activateSession(user, token, isNewDevice = true)
+                _uiState.update { it.copy(isAuthBusy = false, pendingTwoStep = null) }
+                showToast("2-Step Verification passed", ToastTone.Success)
+            } else {
+                _uiState.update { it.copy(isAuthBusy = false, authError = "Account not found.") }
+            }
+        }
+    }
+
+    fun signInWithPasskeyHint() {
+        val hint = _uiState.value.savedLoginHint
+        if (hint == null) {
+            showToast("Add a passkey in Settings > Account > Passkey first.", ToastTone.Info)
+            return
+        }
+        viewModelScope.launch {
+            val user = _uiState.value.currentUser
+            if (user != null) {
+                showToast("Passkey ready on this device.", ToastTone.Success)
+            } else {
+                showToast("Use your Google or email login on this device, then verify with your passkey.", ToastTone.Info)
+            }
+        }
+    }
+
+    private suspend fun activateSession(user: UserAccount, token: String, isNewDevice: Boolean) {
+        currentBearerToken = token
+        sessionStore.saveBearerToken(token)
+        if (isNewDevice) {
+            securityRepo.recordAlert(
+                userId = user.id,
+                type = "new_device_login",
+                title = "New device login",
+                detail = "Signed in as ${user.email}"
+            )
+        }
+        accountRepo.updatePresence(user.id, true)
+        _uiState.update { it.copy(currentUser = user, currentToken = token, authError = null) }
+        refreshUserData(user.id, token)
+    }
+
+    fun saveOnboardingOrProfile(
+        displayName: String,
+        username: String,
+        avatarUrl: String?,
+        bio: String,
+        country: String,
+        gender: String,
+        age: Int?,
+        phoneE164: String?,
+        onDone: (() -> Unit)? = null
+    ) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthBusy = true, authError = null) }
+            val res = accountRepo.saveProfile(
+                userId = user.id,
+                email = user.email,
+                displayName = displayName,
+                username = username,
+                avatarUrl = avatarUrl,
+                bio = bio,
+                country = country,
+                gender = gender,
+                age = age,
+                phoneE164 = phoneE164
+            )
+            res.fold(
+                onSuccess = { prof ->
+                    _uiState.update { it.copy(isAuthBusy = false, currentProfile = prof, showEditProfile = false) }
+                    showToast("Saved!", ToastTone.Success)
+                    onDone?.invoke()
+                },
+                onFailure = { e ->
+                    _uiState.update { it.copy(isAuthBusy = false, authError = e.message) }
+                    showToast(e.message ?: "Could not save profile", ToastTone.Error)
+                }
+            )
+        }
+    }
+
+    fun saveSocialHandles(handles: List<SocialHandleItem>) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            accountRepo.saveSocialHandles(user.id, handles)
+            _uiState.update { it.copy(socialHandles = handles) }
+            showToast("Social links saved", ToastTone.Success)
+        }
+    }
+
+    fun updatePrivacy(isPrivate: Boolean, findFriends: Boolean, useMyLocation: Boolean) {
+        val user = _uiState.value.currentUser ?: return
+        val prof = _uiState.value.currentProfile ?: return
+        viewModelScope.launch {
+            accountRepo.updatePrivacySettings(user.id, isPrivate, findFriends, useMyLocation)
+            _uiState.update {
+                it.copy(
+                    currentProfile = prof.copy(
+                        isPrivate = isPrivate,
+                        findFriendsEnabled = findFriends,
+                        useMyLocation = useMyLocation
+                    )
+                )
+            }
+            showToast("Privacy settings updated", ToastTone.Success)
+        }
+    }
+
+    fun updatePhoneNumber(newPhoneE164: String) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val res = accountRepo.updatePhoneNumber(user.id, newPhoneE164)
+            res.fold(
+                onSuccess = { phone ->
+                    _uiState.update { it.copy(currentProfile = it.currentProfile?.copy(phoneNumber = phone)) }
+                    showToast("Phone number updated", ToastTone.Success)
+                },
+                onFailure = { e -> showToast(e.message ?: "Failed to update phone", ToastTone.Error) }
+            )
+        }
+    }
+
+    fun updatePassword(currentPassword: String?, newPassword: String) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val res = accountRepo.setOrChangePassword(user.id, currentPassword, newPassword, _uiState.value.currentToken)
+            res.fold(
+                onSuccess = { wasSet ->
+                    securityRepo.recordAlert(
+                        userId = user.id,
+                        type = if (wasSet) "password_set" else "password_changed",
+                        title = if (wasSet) "Password set" else "Password changed",
+                        detail = if (wasSet) "Added password login to your account." else "Other devices were logged out."
+                    )
+                    refreshUserData(user.id, _uiState.value.currentToken)
+                    showToast(
+                        if (wasSet) "Password set! You can now sign in with email or username."
+                        else "Password changed. Other devices were logged out.",
+                        ToastTone.Success
+                    )
+                },
+                onFailure = { e -> showToast(e.message ?: "Password update failed", ToastTone.Error) }
+            )
+        }
+    }
+
+    fun addPasskey(name: String) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            securityRepo.addPasskey(user.id, name)
+            refreshUserData(user.id, _uiState.value.currentToken)
+            showToast("Passkey added", ToastTone.Success)
+        }
+    }
+
+    fun renamePasskey(id: String, name: String) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            securityRepo.renamePasskey(user.id, id, name)
+            refreshUserData(user.id, _uiState.value.currentToken)
+            showToast("Passkey renamed", ToastTone.Success)
+        }
+    }
+
+    fun removePasskey(item: PasskeyItem) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            securityRepo.removePasskey(user.id, item.id, item.name)
+            refreshUserData(user.id, _uiState.value.currentToken)
+            showToast("Passkey removed", ToastTone.Info)
+        }
+    }
+
+    fun markAllAlertsRead() {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            securityRepo.markAllAlertsRead(user.id)
+            refreshUserData(user.id, _uiState.value.currentToken)
+            showToast("All alerts marked read", ToastTone.Success)
+        }
+    }
+
+    fun removeDeviceSession(token: String) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            accountRepo.revokeSession(user.id, token)
+            securityRepo.recordAlert(user.id, "device_removed", "Device removed", "Signed out an active session.")
+            refreshUserData(user.id, _uiState.value.currentToken)
+            showToast("Device logged out", ToastTone.Info)
+        }
+    }
+
+    fun beginTotpSetup() {
+        _uiState.update { it.copy(pendingTotpSecret = CryptoUtils.generateTotpSecret()) }
+    }
+
+    fun enableTwoStep(method: String, totpCode: String? = null) {
+        val user = _uiState.value.currentUser ?: return
+        val secret = _uiState.value.pendingTotpSecret
+        viewModelScope.launch {
+            if (method == "totp") {
+                if (secret.isNullOrBlank() || !CryptoUtils.verifyTotpCode(secret, totpCode.orEmpty())) {
+                    showToast("Invalid 6-digit authenticator code.", ToastTone.Error)
+                    return@launch
+                }
+            }
+            securityRepo.enableTwoStep(user.id, method, secret)
+            _uiState.update { it.copy(pendingTotpSecret = null) }
+            refreshUserData(user.id, _uiState.value.currentToken)
+            showToast("2-Step Verification enabled ($method)", ToastTone.Success)
+        }
+    }
+
+    fun disableTwoStep() {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            securityRepo.disableTwoStep(user.id)
+            refreshUserData(user.id, _uiState.value.currentToken)
+            showToast("2-Step Verification disabled", ToastTone.Info)
+        }
+    }
+
+    fun regenerateBackupCodes() {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val codes = securityRepo.regenerateBackupCodes(user.id)
+            _uiState.update { it.copy(generatedBackupCodesOnce = codes) }
+            refreshUserData(user.id, _uiState.value.currentToken)
+            showToast("10 new backup codes generated", ToastTone.Success)
+        }
+    }
+
+    fun toggleSavedLoginInfo(save: Boolean) {
+        val user = _uiState.value.currentUser
+        val prof = _uiState.value.currentProfile
+        viewModelScope.launch {
+            val hint = if (save && user != null) {
+                SavedLoginHint(user.email, prof?.displayName ?: user.email.substringBefore('@'), user.provider)
+            } else null
+            sessionStore.saveLoginHint(hint)
+            _uiState.update { it.copy(savedLoginHint = hint) }
+            showToast(if (hint != null) "Login info saved on this device" else "Saved login removed", ToastTone.Info)
+        }
+    }
+
+    fun submitProblemReport(category: String, description: String, onSuccess: () -> Unit) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val res = accountRepo.submitProblemReport(user.id, category, description)
+            res.fold(
+                onSuccess = {
+                    showToast("Report submitted. Thank you!", ToastTone.Success)
+                    onSuccess()
+                },
+                onFailure = { e -> showToast(e.message ?: "Report failed", ToastTone.Error) }
+            )
+        }
+    }
+
+    fun scheduleAccountDeletion() {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val res = accountRepo.scheduleAccountDeletion(user.id)
+            res.fold(
+                onSuccess = { whenIso ->
+                    showToast("Deletion scheduled for ${whenIso.take(10)}", ToastTone.Warning)
+                    signOut()
+                },
+                onFailure = { e -> showToast(e.message ?: "Could not delete account", ToastTone.Error) }
+            )
+        }
+    }
+
+    fun signOut() {
+        val uid = _uiState.value.currentUser?.id
+        val tok = _uiState.value.currentToken
+        viewModelScope.launch {
+            if (uid != null) accountRepo.updatePresence(uid, false)
+            if (uid != null && !tok.isNullOrBlank()) accountRepo.revokeSession(uid, tok)
+            GoogleSignInHelper.signOutFirebase()
+            currentBearerToken = null
+            sessionStore.saveBearerToken(null)
+            _uiState.update {
+                it.copy(
+                    currentUser = null,
+                    currentProfile = null,
+                    currentToken = null,
+                    showSettings = false,
+                    showEditProfile = false,
+                    pendingTwoStep = null,
+                    pendingVerification = null,
+                    selectedTab = LiveConnectTab.Messages
+                )
+            }
+            showToast("Signed out", ToastTone.Info)
+        }
+    }
+
+    fun refreshFoundationChecks(showToast: Boolean = true) {
+        if (_uiState.value.isCheckingStatus) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isCheckingStatus = true,
+                    status = it.status.copy(
+                        sqlite = it.status.sqlite.copy(state = CheckState.Checking),
+                        firestore = it.status.firestore.copy(state = CheckState.Checking),
+                        backendApi = it.status.backendApi.copy(state = CheckState.Checking)
+                    )
+                )
+            }
+            val result = healthRepository.runAllChecks()
+            _uiState.update { it.copy(isCheckingStatus = false, status = result) }
+            if (showToast) showToast("Foundation checks updated", ToastTone.Info)
+        }
+    }
+
+    fun showToast(text: String, tone: ToastTone = ToastTone.Info) {
+        toastJob?.cancel()
+        _uiState.update { it.copy(toast = ToastMessage(text = text, tone = tone)) }
+        toastJob = viewModelScope.launch {
+            delay(3000L)
+            _uiState.update { it.copy(toast = null) }
+        }
+    }
+
+    fun dismissToast() {
+        toastJob?.cancel()
+        _uiState.update { it.copy(toast = null) }
+    }
+}

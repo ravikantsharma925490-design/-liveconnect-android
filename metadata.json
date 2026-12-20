@@ -1,0 +1,6 @@
+{
+  "name": "LiveConnect",
+  "description": "Real-time messaging, video and audio calls app — foundation build with Firebase Firestore, SQLite persistence, responsive navigation shell, and Android configuration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

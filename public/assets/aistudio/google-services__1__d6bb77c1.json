@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "349200252771",
+    "project_id": "liveconnect-android",
+    "storage_bucket": "liveconnect-android.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:349200252771:android:f33e6c02d4876f6e27dd56",
+        "android_client_info": {
+          "package_name": "com.liveconnect.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "349200252771-8vhvhm6coa4pii2tl1vh33hon1rp2kqk.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.liveconnect.app",
+            "certificate_hash": "256a0169e1d563f2e5b7e9916105c773b4265916"
+          }
+        },
+        {
+          "client_id": "349200252771-78chhq0n0obngk6fc1kbra25mg72e885.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBbRnk0mJmhd1REq-bo4ajDidN3m34lWZU"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "349200252771-78chhq0n0obngk6fc1kbra25mg72e885.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
