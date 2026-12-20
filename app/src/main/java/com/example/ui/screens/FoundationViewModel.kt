@@ -2,9 +2,11 @@ package com.example.ui.screens
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.auth.GoogleSignInHelper
+import com.example.chat.MediaUploadService
 import com.example.config.PlatformDetails
 import com.example.config.PlatformInfo
 import com.example.data.CheckState
@@ -20,6 +22,7 @@ import com.example.data.model.PendingSignupVerification
 import com.example.data.model.PendingTwoStepChallenge
 import com.example.data.model.SavedLoginHint
 import com.example.data.model.SecurityAlertItem
+import com.example.data.model.SignupFormPayload
 import com.example.data.model.SocialHandleItem
 import com.example.data.model.TwoStepState
 import com.example.data.model.UserAccount
@@ -85,6 +88,7 @@ class FoundationViewModel(
     val securityRepo = SecurityRepository(application)
 
     private var currentBearerToken: String? = null
+    private val mediaService = MediaUploadService(application) { currentBearerToken }
     private val healthRepository = HealthRepository(
         context = application,
         tokenProvider = { currentBearerToken }
@@ -191,6 +195,31 @@ class FoundationViewModel(
 
     // --- Auth Actions ---
 
+    fun startSignupFull(payload: SignupFormPayload) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthBusy = true, authError = null) }
+            val result = accountRepo.startEmailSignupVerification(
+                email = payload.email,
+                password = payload.password,
+                profilePayload = payload
+            )
+            result.fold(
+                onSuccess = { pending ->
+                    _uiState.update { it.copy(isAuthBusy = false, pendingVerification = pending) }
+                    val msg = if (pending.mode.name == "Link") {
+                        "Verification link mode active for ${pending.email}."
+                    } else {
+                        "6-digit verification code sent to ${pending.email}"
+                    }
+                    showToast(msg, ToastTone.Info)
+                },
+                onFailure = { e ->
+                    _uiState.update { it.copy(isAuthBusy = false, authError = e.message) }
+                }
+            )
+        }
+    }
+
     fun startSignup(email: String, password: String) {
         viewModelScope.launch {
             _uiState.update { it.copy(isAuthBusy = true, authError = null) }
@@ -214,7 +243,12 @@ class FoundationViewModel(
 
     fun resendSignupVerification() {
         val pending = _uiState.value.pendingVerification ?: return
-        startSignup(pending.email, pending.password)
+        val payload = pending.profilePayload
+        if (payload != null) {
+            startSignupFull(payload)
+        } else {
+            startSignup(pending.email, pending.password)
+        }
     }
 
     fun completeSignupVerification(code: String) {
@@ -226,12 +260,42 @@ class FoundationViewModel(
                 onSuccess = { (user, token) ->
                     activateSession(user, token, isNewDevice = false)
                     _uiState.update { it.copy(isAuthBusy = false, pendingVerification = null) }
-                    showToast("Email verified! Complete your profile to continue.", ToastTone.Success)
+                    val msg = if (pending.profilePayload != null) {
+                        "Email verified! Welcome to LiveConnect."
+                    } else {
+                        "Email verified! Complete your profile to continue."
+                    }
+                    showToast(msg, ToastTone.Success)
                 },
                 onFailure = { e ->
                     _uiState.update { it.copy(isAuthBusy = false, authError = e.message) }
                 }
             )
+        }
+    }
+
+    fun forgotPassword(identifier: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthBusy = true, authError = null) }
+            val res = accountRepo.requestPasswordReset(identifier, _uiState.value.savedLoginHint)
+            res.fold(
+                onSuccess = { sentTo ->
+                    _uiState.update { it.copy(isAuthBusy = false) }
+                    showToast("Password reset link requested for $sentTo", ToastTone.Success)
+                },
+                onFailure = { e ->
+                    _uiState.update { it.copy(isAuthBusy = false, authError = e.message) }
+                    showToast(e.message ?: "Could not send reset email", ToastTone.Error)
+                }
+            )
+        }
+    }
+
+    fun clearSavedLoginHint() {
+        viewModelScope.launch {
+            sessionStore.saveLoginHint(null)
+            _uiState.update { it.copy(savedLoginHint = null) }
+            showToast("Saved login removed", ToastTone.Info)
         }
     }
 
@@ -241,21 +305,29 @@ class FoundationViewModel(
             val res = accountRepo.loginWithIdentifier(identifier, password)
             res.fold(
                 onSuccess = { (user, token) ->
-                    val ts = securityRepo.getTwoStepState(user.id)
+                    accountRepo.restoreAuthoritativeProfileFromFirestore(user.id)
+                    val freshUser = accountRepo.getUserById(user.id) ?: user
+                    val ts = securityRepo.getTwoStepState(freshUser.id)
                     if (ts.enabled) {
+                        val challengeId = if (ts.method == "email") {
+                            accountRepo.sendTwoStepEmailCode(freshUser.id, freshUser.email).getOrDefault(CryptoUtils.generateId("2fa"))
+                        } else {
+                            CryptoUtils.generateId("2fa")
+                        }
                         _uiState.update {
                             it.copy(
                                 isAuthBusy = false,
                                 pendingTwoStep = PendingTwoStepChallenge(
-                                    userId = user.id,
-                                    email = user.email,
+                                    userId = freshUser.id,
+                                    email = freshUser.email,
                                     method = ts.method,
-                                    provider = user.provider
+                                    provider = freshUser.provider,
+                                    challengeId = challengeId
                                 )
                             )
                         }
                     } else {
-                        activateSession(user, token, isNewDevice = true)
+                        activateSession(freshUser, token, isNewDevice = true)
                         _uiState.update { it.copy(isAuthBusy = false) }
                         showToast("Signed in successfully", ToastTone.Success)
                     }
@@ -283,6 +355,11 @@ class FoundationViewModel(
                         onSuccess = { (user, token) ->
                             val ts = securityRepo.getTwoStepState(user.id)
                             if (ts.enabled) {
+                                val challengeId = if (ts.method == "email") {
+                                    accountRepo.sendTwoStepEmailCode(user.id, user.email).getOrDefault(CryptoUtils.generateId("2fa"))
+                                } else {
+                                    CryptoUtils.generateId("2fa")
+                                }
                                 _uiState.update {
                                     it.copy(
                                         isAuthBusy = false,
@@ -290,7 +367,8 @@ class FoundationViewModel(
                                             userId = user.id,
                                             email = user.email,
                                             method = ts.method,
-                                            provider = "google"
+                                            provider = "google",
+                                            challengeId = challengeId
                                         )
                                     )
                                 }
@@ -322,13 +400,14 @@ class FoundationViewModel(
                 when (challenge.method) {
                     "password" -> accountRepo.verifyCurrentPassword(challenge.userId, codeOrPassword)
                     "totp" -> securityRepo.verifyTotpForUser(challenge.userId, codeOrPassword)
-                    else -> codeOrPassword.filter { it.isDigit() }.length == 6
+                    else -> accountRepo.verifyTwoStepEmailCode(challenge.userId, codeOrPassword)
                 }
             }
             if (!ok) {
                 _uiState.update { it.copy(isAuthBusy = false, authError = "Verification failed. Check your code or try a backup code.") }
                 return@launch
             }
+            accountRepo.restoreAuthoritativeProfileFromFirestore(challenge.userId)
             val user = accountRepo.getUserById(challenge.userId)
             if (user != null) {
                 val token = accountRepo.createSession(user.id)
@@ -338,6 +417,61 @@ class FoundationViewModel(
             } else {
                 _uiState.update { it.copy(isAuthBusy = false, authError = "Account not found.") }
             }
+        }
+    }
+
+    fun resendTwoStepCode() {
+        val challenge = _uiState.value.pendingTwoStep ?: return
+        viewModelScope.launch {
+            val res = accountRepo.sendTwoStepEmailCode(challenge.userId, challenge.email)
+            res.fold(
+                onSuccess = { newId ->
+                    _uiState.update {
+                        it.copy(
+                            pendingTwoStep = challenge.copy(challengeId = newId),
+                            authError = null
+                        )
+                    }
+                    showToast("New verification code sent to ${challenge.email}", ToastTone.Info)
+                },
+                onFailure = { e ->
+                    _uiState.update { it.copy(authError = e.message) }
+                }
+            )
+        }
+    }
+
+    fun reverifyGoogleForTwoStep(activityContext: Context) {
+        val challenge = _uiState.value.pendingTwoStep ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthBusy = true, authError = null) }
+            val gRes = GoogleSignInHelper.signInWithGoogle(activityContext)
+            gRes.fold(
+                onSuccess = { profile ->
+                    if (!profile.email.equals(challenge.email, ignoreCase = true)) {
+                        _uiState.update {
+                            it.copy(
+                                isAuthBusy = false,
+                                authError = "Please select ${challenge.email} to complete verification."
+                            )
+                        }
+                        return@launch
+                    }
+                    accountRepo.restoreAuthoritativeProfileFromFirestore(challenge.userId)
+                    val user = accountRepo.getUserById(challenge.userId)
+                    if (user != null) {
+                        val token = accountRepo.createSession(user.id)
+                        activateSession(user, token, isNewDevice = true)
+                        _uiState.update { it.copy(isAuthBusy = false, pendingTwoStep = null) }
+                        showToast("Google re-verification passed", ToastTone.Success)
+                    } else {
+                        _uiState.update { it.copy(isAuthBusy = false, authError = "Account not found.") }
+                    }
+                },
+                onFailure = { e ->
+                    _uiState.update { it.copy(isAuthBusy = false, authError = e.message) }
+                }
+            )
         }
     }
 
@@ -371,6 +505,18 @@ class FoundationViewModel(
         accountRepo.updatePresence(user.id, true)
         _uiState.update { it.copy(currentUser = user, currentToken = token, authError = null) }
         refreshUserData(user.id, token)
+        val existingHint = _uiState.value.savedLoginHint
+        val prof = _uiState.value.currentProfile
+        if (existingHint != null && existingHint.email.equals(user.email, ignoreCase = true) && prof != null) {
+            val updated = existingHint.copy(
+                displayName = prof.displayName.ifBlank { existingHint.displayName },
+                username = prof.username.ifBlank { existingHint.username }
+            )
+            if (updated != existingHint) {
+                sessionStore.saveLoginHint(updated)
+                _uiState.update { it.copy(savedLoginHint = updated) }
+            }
+        }
     }
 
     fun saveOnboardingOrProfile(
@@ -387,12 +533,25 @@ class FoundationViewModel(
         val user = _uiState.value.currentUser ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(isAuthBusy = true, authError = null) }
+            val previousAvatar = _uiState.value.currentProfile?.avatarUrl
+            var resolvedAvatar = avatarUrl
+            if (!avatarUrl.isNullOrBlank() && avatarUrl.startsWith("content://")) {
+                val uploadRes = mediaService.prepareAndUpload(Uri.parse(avatarUrl), "profile")
+                if (uploadRes.isFailure) {
+                    val err = uploadRes.exceptionOrNull()?.message ?: "Profile picture upload failed."
+                    _uiState.update { it.copy(isAuthBusy = false, authError = err) }
+                    showToast(err, ToastTone.Error)
+                    return@launch
+                }
+                val uploaded = uploadRes.getOrThrow()
+                resolvedAvatar = uploaded.remoteUrl ?: uploaded.localPath
+            }
             val res = accountRepo.saveProfile(
                 userId = user.id,
                 email = user.email,
                 displayName = displayName,
                 username = username,
-                avatarUrl = avatarUrl,
+                avatarUrl = resolvedAvatar,
                 bio = bio,
                 country = country,
                 gender = gender,
@@ -401,6 +560,13 @@ class FoundationViewModel(
             )
             res.fold(
                 onSuccess = { prof ->
+                    // Clean up replaced or removed remote avatar asset on a best-effort basis
+                    if (!previousAvatar.isNullOrBlank() &&
+                        previousAvatar.startsWith("https://") &&
+                        previousAvatar != prof.avatarUrl
+                    ) {
+                        mediaService.deleteCloudAsset(remoteUrl = previousAvatar, resourceType = "image")
+                    }
                     _uiState.update { it.copy(isAuthBusy = false, currentProfile = prof, showEditProfile = false) }
                     showToast("Saved!", ToastTone.Success)
                     onDone?.invoke()
@@ -569,7 +735,12 @@ class FoundationViewModel(
         val prof = _uiState.value.currentProfile
         viewModelScope.launch {
             val hint = if (save && user != null) {
-                SavedLoginHint(user.email, prof?.displayName ?: user.email.substringBefore('@'), user.provider)
+                SavedLoginHint(
+                    email = user.email,
+                    displayName = prof?.displayName ?: user.email.substringBefore('@'),
+                    provider = user.provider,
+                    username = prof?.username
+                )
             } else null
             sessionStore.saveLoginHint(hint)
             _uiState.update { it.copy(savedLoginHint = hint) }

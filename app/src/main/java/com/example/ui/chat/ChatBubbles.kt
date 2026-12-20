@@ -302,4 +302,6 @@ object ChatBubbles {
     private val BY_ID: Map<String, BubbleStyle> = ALL.associateBy { it.id }
 
     fun get(id: String?): BubbleStyle = BY_ID[id] ?: ALL.first()
+
+    fun isValidId(id: String?): Boolean = !id.isNullOrBlank() && BY_ID.containsKey(id)
 }

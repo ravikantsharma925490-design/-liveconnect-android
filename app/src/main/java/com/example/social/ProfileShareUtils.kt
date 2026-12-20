@@ -27,14 +27,21 @@ object ProfileShareUtils {
     private val ID_REGEX = Regex("^[a-zA-Z0-9_\\-]{3,128}$")
     private val URL_UID_REGEX = Regex("/u/([a-zA-Z0-9_\\-]{3,128})")
     private val SCHEME_UID_REGEX = Regex("^liveconnect://u/([a-zA-Z0-9_\\-]{3,128})")
+    private val QUERY_PROFILE_REGEX = Regex("[?&]profile=@?([a-zA-Z0-9_]{3,32})")
 
     fun buildProfileUrl(context: Context, userId: String): String {
         val base = ApiConfig.baseUrl(context).trimEnd('/')
         return "$base/u/$userId"
     }
 
+    fun buildUsernameProfileUrl(context: Context, username: String): String {
+        val base = ApiConfig.baseUrl(context).trimEnd('/')
+        val clean = username.trim().lowercase().removePrefix("@")
+        return "$base/?profile=$clean"
+    }
+
     fun buildInviteText(context: Context, displayName: String, username: String, userId: String): String {
-        val url = buildProfileUrl(context, userId)
+        val url = if (username.isNotBlank()) buildUsernameProfileUrl(context, username) else buildProfileUrl(context, userId)
         return "Connect with $displayName (@$username) on LiveConnect: $url"
     }
 
@@ -44,7 +51,7 @@ object ProfileShareUtils {
     }
 
     /**
-     * Parses a scanned QR string, deep link, or user ID into a target userId or @username query.
+     * Parses a scanned QR string, deep link (?profile=username or /u/id), or user ID into a target.
      */
     sealed class ParsedTarget {
         data class UserId(val id: String) : ParsedTarget()
@@ -56,6 +63,10 @@ object ProfileShareUtils {
         val raw = rawInput?.trim().orEmpty()
         if (raw.isEmpty()) return ParsedTarget.Invalid
 
+        QUERY_PROFILE_REGEX.find(raw)?.groupValues?.getOrNull(1)?.let { uname ->
+            val clean = uname.lowercase()
+            if (clean.matches(Regex("^[a-z0-9_]{3,32}$"))) return ParsedTarget.Username(clean)
+        }
         SCHEME_UID_REGEX.find(raw)?.groupValues?.getOrNull(1)?.let { id ->
             if (ID_REGEX.matches(id)) return ParsedTarget.UserId(id)
         }

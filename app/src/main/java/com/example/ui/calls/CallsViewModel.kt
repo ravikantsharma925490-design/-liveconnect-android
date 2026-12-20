@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.calls.AudioRouteManager
 import com.example.calls.CallChatLogHelper
 import com.example.calls.CallTonesPlayer
+import com.example.calls.WebRtcIceConfig
 import com.example.calls.WebRtcP2pSession
 import com.example.config.FirebaseClient
 import com.example.config.FirestoreCollections
@@ -25,6 +26,7 @@ import com.example.data.model.SocialUserCard
 import com.example.data.model.canChatOrCall
 import com.example.ui.components.ToastTone
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -71,6 +73,8 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
     private var myAvatarUrl: String? = null
     private var onToastCallback: ((String, ToastTone) -> Unit)? = null
     private var incomingListener: ListenerRegistration? = null
+    private var outgoingHistoryListener: ListenerRegistration? = null
+    private var deletedCallsListener: ListenerRegistration? = null
     private var activeCallDocListener: ListenerRegistration? = null
     private var p2pSession: WebRtcP2pSession? = null
     private var ringTimeoutJob: Job? = null
@@ -93,15 +97,23 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
         activeUserId = userId
         if (userId == null) {
             cleanupSession()
-            incomingListener?.remove()
-            incomingListener = null
+            removeHistoryListeners()
             _state.value = CallsUiState()
             return
         }
         if (changed) {
             refreshHistory()
-            listenForIncomingCalls(userId)
+            listenForIncomingAndHistoryCalls(userId)
         }
+    }
+
+    private fun removeHistoryListeners() {
+        incomingListener?.remove()
+        incomingListener = null
+        outgoingHistoryListener?.remove()
+        outgoingHistoryListener = null
+        deletedCallsListener?.remove()
+        deletedCallsListener = null
     }
 
     private fun toast(msg: String, tone: ToastTone = ToastTone.Info) {
@@ -209,6 +221,9 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
                     audioRouter.applyRoute(defaultRoute)
                     val prefs = notificationsRepo.getSettings(uid)
                     tones.startOutgoingRingback(enabled = prefs.callRingtones)
+                    viewModelScope.launch {
+                        WebRtcIceConfig.fetchTurnServersFromBackend(getApplication(), tokenProvider())
+                    }
                     startP2p(session)
                     listenActiveCallDoc(record.id)
                     // Send notification record for callee
@@ -244,6 +259,14 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
         val incoming = _state.value.incomingCall ?: return
         val uid = activeUserId ?: return
         viewModelScope.launch {
+            val relation = socialRepo.getFollowRelation(uid, incoming.callerId)
+            if (!canChatOrCall(uid, incoming.callerId, relation)) {
+                tones.stop()
+                _state.update { it.copy(incomingCall = null) }
+                callsRepo.updateCallStatus(incoming.callId, CallStatus.REJECTED, uid)
+                toast("Call blocked by privacy settings.", ToastTone.Warning)
+                return@launch
+            }
             tones.stop()
             val defaultRoute = if (incoming.callType == CallType.VIDEO) AudioRoute.SPEAKER else AudioRoute.EARPIECE
             val connected = incoming.copy(
@@ -256,6 +279,7 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
             audioRouter.applyRoute(defaultRoute)
             callsRepo.updateCallStatus(incoming.callId, CallStatus.ACCEPTED, uid)
             callsRepo.updateCallStatus(incoming.callId, CallStatus.CONNECTED, uid)
+            WebRtcIceConfig.fetchTurnServersFromBackend(getApplication(), tokenProvider())
             val prefs = notificationsRepo.getSettings(uid)
             tones.playConnectedTone(enabled = prefs.callRingtones)
             startP2p(connected)
@@ -300,6 +324,7 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
                     peerUserId = cur.peerUserId,
                     peerDisplayName = cur.peerDisplayName,
                     peerUsername = cur.peerUsername,
+                    peerAvatarUrl = cur.peerAvatarUrl,
                     callType = cur.callType,
                     endStatus = finalStatus,
                     durationSec = duration
@@ -343,6 +368,21 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { st -> st.copy(activeCall = st.activeCall?.copy(audioRoute = route)) }
     }
 
+    fun switchToVideo() {
+        val cur = _state.value.activeCall ?: return
+        if (cur.callType == CallType.VIDEO) return
+        audioRouter.applyRoute(AudioRoute.SPEAKER)
+        _state.update { st ->
+            st.copy(
+                activeCall = st.activeCall?.copy(
+                    callType = CallType.VIDEO,
+                    isCameraEnabled = true,
+                    audioRoute = AudioRoute.SPEAKER
+                )
+            )
+        }
+    }
+
     private fun startCallTimer() {
         timerJob?.cancel()
         timerJob = viewModelScope.launch {
@@ -371,22 +411,64 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
         ).also { it.startSignalingListeners() }
     }
 
-    private fun listenForIncomingCalls(currentUserId: String) {
-        incomingListener?.remove()
+    private suspend fun syncCallDocToLocal(currentUserId: String, doc: DocumentSnapshot) {
+        val callId = doc.getString("id") ?: doc.id
+        val callerId = doc.getString("callerId") ?: return
+        val calleeId = doc.getString("calleeId") ?: return
+        val isOutgoing = callerId == currentUserId
+        val peerId = if (isOutgoing) calleeId else callerId
+        val startedAtIso = doc.getTimestamp("createdAt")?.toDate()?.toInstant()?.toString()
+            ?: java.time.Instant.now().toString()
+        val answeredAtIso = doc.getTimestamp("answeredAt")?.toDate()?.toInstant()?.toString()
+        val endedAtIso = doc.getTimestamp("endedAt")?.toDate()?.toInstant()?.toString()
+        callsRepo.upsertCallFromRemote(
+            callId = callId,
+            callerId = callerId,
+            calleeId = calleeId,
+            callType = CallType.fromWire(doc.getString("callType")),
+            status = CallStatus.fromWire(doc.getString("status")),
+            roomName = doc.getString("roomName").orEmpty(),
+            callerDeviceId = doc.getString("callerDeviceId"),
+            calleeDeviceId = doc.getString("calleeDeviceId"),
+            startedAtIso = startedAtIso,
+            answeredAtIso = answeredAtIso,
+            endedAtIso = endedAtIso,
+            peerUserId = peerId,
+            peerDisplayName = if (isOutgoing) doc.getString("calleeDisplayName") else doc.getString("callerDisplayName"),
+            peerUsername = if (isOutgoing) doc.getString("calleeUsername") else doc.getString("callerUsername"),
+            peerAvatarUrl = if (isOutgoing) doc.getString("calleeAvatarUrl") else doc.getString("callerAvatarUrl")
+        )
+    }
+
+    private fun listenForIncomingAndHistoryCalls(currentUserId: String) {
+        removeHistoryListeners()
         val fs = FirebaseClient.getFirestore(getApplication()) ?: return
         if (FirebaseAuth.getInstance().currentUser == null) return
+
+        // Incoming calls + real-time incoming history
         incomingListener = fs.collection(FirestoreCollections.CALLS)
             .whereEqualTo("calleeId", currentUserId)
             .addSnapshotListener { snap, _ ->
                 if (snap == null) return@addSnapshotListener
+                viewModelScope.launch {
+                    for (doc in snap.documents) {
+                        syncCallDocToLocal(currentUserId, doc)
+                    }
+                    refreshHistory()
+                }
                 for (doc in snap.documents) {
                     val status = CallStatus.fromWire(doc.getString("status"))
                     if (status != CallStatus.CALLING && status != CallStatus.RINGING) continue
                     val callId = doc.getString("id") ?: doc.id
+                    // Skip if already answered on another device
+                    val acceptedDevice = doc.getString("calleeDeviceId")
+                    if (!acceptedDevice.isNullOrBlank() && acceptedDevice != callsRepo.deviceId) continue
+
                     if (_state.value.activeCall != null || _state.value.incomingCall != null) {
-                        // Already busy — reject incoming call
-                        viewModelScope.launch {
-                            callsRepo.updateCallStatus(callId, CallStatus.REJECTED, currentUserId)
+                        if (_state.value.incomingCall?.callId != callId && _state.value.activeCall?.callId != callId) {
+                            viewModelScope.launch {
+                                callsRepo.updateCallStatus(callId, CallStatus.REJECTED, currentUserId)
+                            }
                         }
                         continue
                     }
@@ -415,6 +497,34 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
                     break
                 }
             }
+
+        // Outgoing calls real-time history sync
+        outgoingHistoryListener = fs.collection(FirestoreCollections.CALLS)
+            .whereEqualTo("callerId", currentUserId)
+            .addSnapshotListener { snap, _ ->
+                if (snap == null) return@addSnapshotListener
+                viewModelScope.launch {
+                    for (doc in snap.documents) {
+                        syncCallDocToLocal(currentUserId, doc)
+                    }
+                    refreshHistory()
+                }
+            }
+
+        // Per-user deleted call markers real-time sync
+        deletedCallsListener = fs.collection(FirestoreCollections.USERS)
+            .document(currentUserId)
+            .collection(FirestoreCollections.USER_DELETED_CALLS)
+            .addSnapshotListener { snap, _ ->
+                if (snap == null) return@addSnapshotListener
+                viewModelScope.launch {
+                    for (doc in snap.documents) {
+                        val cid = doc.getString("callId") ?: doc.id
+                        if (cid.isNotBlank()) callsRepo.markDeletedLocally(currentUserId, cid)
+                    }
+                    refreshHistory()
+                }
+            }
     }
 
     private fun listenActiveCallDoc(callId: String) {
@@ -426,6 +536,13 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
             .addSnapshotListener { doc, _ ->
                 if (doc == null || !doc.exists()) return@addSnapshotListener
                 val status = CallStatus.fromWire(doc.getString("status"))
+                val calleeDevice = doc.getString("calleeDeviceId")
+                doc.getString("offerSdp")?.takeIf { it.isNotBlank() }?.let { sdp ->
+                    if (_state.value.activeCall?.isOutgoing == false) p2pSession?.notifyRemoteOffer(sdp)
+                }
+                doc.getString("answerSdp")?.takeIf { it.isNotBlank() }?.let { sdp ->
+                    if (_state.value.activeCall?.isOutgoing == true) p2pSession?.notifyRemoteAnswer(sdp)
+                }
                 val cur = _state.value.activeCall
                 if (cur != null && cur.callId == callId) {
                     if (status.isTerminal) {
@@ -440,8 +557,17 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
                     } else if (status == CallStatus.RINGING && cur.status == CallStatus.CALLING) {
                         _state.update { it.copy(activeCall = cur.copy(status = CallStatus.RINGING)) }
                     }
-                } else if (_state.value.incomingCall?.callId == callId && status.isTerminal) {
-                    finishCall(status)
+                } else if (_state.value.incomingCall?.callId == callId) {
+                    if (status.isTerminal) {
+                        finishCall(status)
+                    } else if ((status == CallStatus.ACCEPTED || status == CallStatus.CONNECTED) &&
+                        !calleeDevice.isNullOrBlank() && calleeDevice != callsRepo.deviceId
+                    ) {
+                        // Device-scoped acceptance: answered on another device — dismiss ringing silently
+                        cleanupSession()
+                        _state.update { it.copy(incomingCall = null) }
+                        toast("Answered on another device")
+                    }
                 }
             }
     }
@@ -462,6 +588,6 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         cleanupSession()
-        incomingListener?.remove()
+        removeHistoryListeners()
     }
 }

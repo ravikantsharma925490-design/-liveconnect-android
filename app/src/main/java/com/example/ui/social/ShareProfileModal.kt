@@ -54,7 +54,10 @@ fun ShareProfileModal(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val shareUrl = remember(userId) { ProfileShareUtils.buildProfileUrl(context, userId) }
+    val shareUrl = remember(userId, username) {
+        if (username.isNotBlank()) ProfileShareUtils.buildUsernameProfileUrl(context, username)
+        else ProfileShareUtils.buildProfileUrl(context, userId)
+    }
     val qrBitmap = remember(shareUrl) {
         runCatching { ProfileShareUtils.generateQrBitmap(shareUrl, 512) }.getOrNull()
     }

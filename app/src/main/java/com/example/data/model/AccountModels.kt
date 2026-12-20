@@ -107,6 +107,20 @@ enum class PendingVerificationMode {
 }
 
 @Immutable
+data class SignupFormPayload(
+    val email: String,
+    val password: String,
+    val displayName: String,
+    val username: String,
+    val country: String,
+    val phoneE164: String,
+    val age: Int,
+    val gender: String,
+    val bio: String = "Hey there! I am using LiveConnect.",
+    val avatarUrl: String? = null
+)
+
+@Immutable
 data class PendingSignupVerification(
     val email: String,
     val password: String,
@@ -114,7 +128,8 @@ data class PendingSignupVerification(
     val otpId: String,
     val expiresAtMillis: Long,
     val dailyCountUsed: Int,
-    val dailyLimit: Int
+    val dailyLimit: Int,
+    val profilePayload: SignupFormPayload? = null
 )
 
 @Immutable
@@ -123,14 +138,16 @@ data class PendingTwoStepChallenge(
     val email: String,
     val method: String,
     val provider: String,
-    val otpCodeHint: String? = null
+    val otpCodeHint: String? = null,
+    val challengeId: String = ""
 )
 
 @Immutable
 data class SavedLoginHint(
     val email: String,
     val displayName: String,
-    val provider: String
+    val provider: String,
+    val username: String? = null
 )
 
 fun defaultSocialHandles(): List<SocialHandleItem> = listOf(

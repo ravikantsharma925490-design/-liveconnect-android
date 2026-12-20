@@ -23,6 +23,7 @@ class SessionStore(private val context: Context) {
         val SAVED_LOGIN_EMAIL = stringPreferencesKey("saved_login_email")
         val SAVED_LOGIN_NAME = stringPreferencesKey("saved_login_name")
         val SAVED_LOGIN_PROVIDER = stringPreferencesKey("saved_login_provider")
+        val SAVED_LOGIN_USERNAME = stringPreferencesKey("saved_login_username")
     }
 
     val isDarkTheme: Flow<Boolean> = context.liveConnectPrefs.data.map { prefs ->
@@ -43,7 +44,8 @@ class SessionStore(private val context: Context) {
         else SavedLoginHint(
             email = email,
             displayName = prefs[Keys.SAVED_LOGIN_NAME] ?: email.substringBefore('@'),
-            provider = prefs[Keys.SAVED_LOGIN_PROVIDER] ?: "google"
+            provider = prefs[Keys.SAVED_LOGIN_PROVIDER] ?: "google",
+            username = prefs[Keys.SAVED_LOGIN_USERNAME]
         )
     }
 
@@ -68,10 +70,13 @@ class SessionStore(private val context: Context) {
                 it.remove(Keys.SAVED_LOGIN_EMAIL)
                 it.remove(Keys.SAVED_LOGIN_NAME)
                 it.remove(Keys.SAVED_LOGIN_PROVIDER)
+                it.remove(Keys.SAVED_LOGIN_USERNAME)
             } else {
                 it[Keys.SAVED_LOGIN_EMAIL] = hint.email
                 it[Keys.SAVED_LOGIN_NAME] = hint.displayName
                 it[Keys.SAVED_LOGIN_PROVIDER] = hint.provider
+                if (hint.username.isNullOrBlank()) it.remove(Keys.SAVED_LOGIN_USERNAME)
+                else it[Keys.SAVED_LOGIN_USERNAME] = hint.username
             }
         }
     }

@@ -64,6 +64,7 @@ import com.example.data.model.UserProfile
 import com.example.i18n.CountryCatalog
 import com.example.i18n.t
 import com.example.ui.auth.CountryPickerModal
+import com.example.ui.social.UserAvatar
 import com.example.ui.social.VerifiedBadge
 import com.example.ui.theme.StatusSuccess
 import kotlinx.coroutines.delay
@@ -107,28 +108,12 @@ fun ProfileTabContent(
             ) {
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(contentAlignment = Alignment.BottomEnd) {
-                            Box(
-                                modifier = Modifier
-                                    .size(72.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primaryContainer),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = profile.displayName.take(1).uppercase(),
-                                    style = MaterialTheme.typography.headlineMedium,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .clip(CircleShape)
-                                    .background(if (profile.isOnline) StatusSuccess else MaterialTheme.colorScheme.outline)
-                                    .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
-                            )
-                        }
+                        UserAvatar(
+                            displayName = profile.displayName,
+                            avatarUrl = profile.avatarUrl,
+                            isOnline = profile.isOnline,
+                            size = 72.dp
+                        )
                         Spacer(Modifier.width(14.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -389,14 +374,31 @@ fun EditProfileModal(
                 IconButton(onClick = onDismiss) { Icon(Icons.Outlined.Close, contentDescription = "Close") }
             }
 
-            OutlinedButton(
-                onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().height(48.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Outlined.AddAPhoto, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(if (avatarUri != null) "Change photo (Cloudinary ready)" else "Pick profile photo")
+                OutlinedButton(
+                    onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("edit_profile_pick_photo")
+                ) {
+                    Icon(Icons.Outlined.AddAPhoto, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (!avatarUri.isNullOrBlank()) "Change photo" else "Pick profile photo")
+                }
+                if (!avatarUri.isNullOrBlank()) {
+                    OutlinedButton(
+                        onClick = { avatarUri = "" },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.height(48.dp).testTag("edit_profile_remove_photo")
+                    ) {
+                        Icon(Icons.Outlined.Close, contentDescription = "Remove photo", modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Remove")
+                    }
+                }
             }
 
             OutlinedTextField(

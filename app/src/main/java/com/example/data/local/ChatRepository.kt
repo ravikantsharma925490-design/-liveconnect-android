@@ -14,8 +14,11 @@ import com.example.data.model.TypingUser
 import com.example.data.model.canChatOrCall
 import com.example.data.remote.ChatApiClient
 import com.example.security.CryptoUtils
+import com.example.ui.chat.ChatBubbles
+import com.example.ui.chat.ChatThemes
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -65,28 +68,44 @@ class ChatRepository(
     }
 
     suspend fun getMyBubbleStyle(userId: String): String = withContext(Dispatchers.IO) {
-        dbHelper.readableDatabase.rawQuery(
+        val fromProfile = dbHelper.readableDatabase.rawQuery(
             "SELECT bubble_style FROM profiles WHERE id = ?", arrayOf(userId)
         ).use {
-            if (it.moveToFirst()) it.getString(0)?.takeIf { s -> s.isNotBlank() } ?: "default"
-            else "default"
+            if (it.moveToFirst()) it.getString(0)?.takeIf { s -> ChatBubbles.isValidId(s) }
+            else null
+        }
+        if (fromProfile != null) return@withContext fromProfile
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT value FROM app_settings WHERE key = ? LIMIT 1", arrayOf("chat_bubble_style_$userId")
+        ).use {
+            if (it.moveToFirst()) it.getString(0)?.takeIf { s -> ChatBubbles.isValidId(s) } ?: ChatBubbles.DEFAULT_ID
+            else ChatBubbles.DEFAULT_ID
         }
     }
 
     suspend fun setMyBubbleStyle(userId: String, bubbleStyle: String): Unit = withContext(Dispatchers.IO) {
+        val validated = if (ChatBubbles.isValidId(bubbleStyle)) bubbleStyle else ChatBubbles.DEFAULT_ID
+        val now = nowIso()
         dbHelper.writableDatabase.execSQL(
             "UPDATE profiles SET bubble_style = ?, updated_at = ? WHERE id = ?",
-            arrayOf(bubbleStyle, nowIso(), userId)
+            arrayOf(validated, now, userId)
+        )
+        dbHelper.writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO app_settings (key, value, updated_by, updated_at) VALUES (?, ?, ?, ?)",
+            arrayOf("chat_bubble_style_$userId", validated, userId, now)
         )
         val fs = FirebaseClient.getFirestore(context)
         if (fs != null && isFirebaseSignedIn()) {
             runCatching {
                 fs.collection(FirestoreCollections.PUBLIC_PROFILES).document(userId)
-                    .update(mapOf("bubbleStyle" to bubbleStyle, "updatedAt" to FieldValue.serverTimestamp()))
+                    .set(
+                        mapOf("bubbleStyle" to validated, "isPublic" to true, "updatedAt" to FieldValue.serverTimestamp()),
+                        SetOptions.merge()
+                    )
                     .await()
             }
         }
-        api.setBubbleStyle(bubbleStyle)
+        api.setBubbleStyle(validated)
     }
 
     // -------------------------------------------------------------------------
@@ -692,32 +711,62 @@ class ChatRepository(
             api.deleteConversation(conversationId)
         }
 
+    private val allowedDisappearingSeconds = setOf(0, 86400, 604800, 7776000)
+
     suspend fun setDisappearingSeconds(conversationId: String, actorId: String, seconds: Int, label: String): Unit =
         withContext(Dispatchers.IO) {
+            val safeSeconds = if (seconds in allowedDisappearingSeconds) seconds else 0
             dbHelper.writableDatabase.execSQL(
                 "UPDATE conversations SET disappearing_seconds = ?, updated_at = ? WHERE id = ?",
-                arrayOf<Any>(seconds, nowIso(), conversationId)
+                arrayOf<Any>(safeSeconds, nowIso(), conversationId)
             )
-            val text = if (seconds == 0) "Disappearing messages turned off" else "Disappearing messages set to $label"
+            val text = if (safeSeconds == 0) "Disappearing messages turned off" else "Disappearing messages set to $label"
             insertSystemMessage(conversationId, actorId, text)
-            api.setDisappearing(conversationId, seconds)
+            val fs = FirebaseClient.getFirestore(context)
+            if (fs != null && isFirebaseSignedIn()) {
+                runCatching {
+                    fs.collection(FirestoreCollections.CONVERSATIONS).document(conversationId)
+                        .update(mapOf("disappearingSeconds" to safeSeconds, "updatedAt" to FieldValue.serverTimestamp()))
+                        .await()
+                }
+            }
+            api.setDisappearing(conversationId, safeSeconds)
         }
 
     suspend fun setConversationTheme(conversationId: String, themeId: String): Unit =
         withContext(Dispatchers.IO) {
+            val safeThemeId = if (ChatThemes.isValidId(themeId)) themeId else "default"
             dbHelper.writableDatabase.execSQL(
                 "UPDATE conversations SET theme_id = ?, updated_at = ? WHERE id = ?",
-                arrayOf(themeId, nowIso(), conversationId)
+                arrayOf(safeThemeId, nowIso(), conversationId)
             )
             val fs = FirebaseClient.getFirestore(context)
             if (fs != null && isFirebaseSignedIn()) {
                 runCatching {
                     fs.collection(FirestoreCollections.CONVERSATIONS).document(conversationId)
-                        .update(mapOf("themeId" to themeId, "updatedAt" to FieldValue.serverTimestamp()))
+                        .update(mapOf("themeId" to safeThemeId, "updatedAt" to FieldValue.serverTimestamp()))
                         .await()
                 }
             }
-            api.setTheme(conversationId, themeId)
+            api.setTheme(conversationId, safeThemeId)
+        }
+
+    suspend fun syncConversationMetaLocal(conversationId: String, themeId: String?, disappearingSeconds: Int?) =
+        withContext(Dispatchers.IO) {
+            val db = dbHelper.writableDatabase
+            val now = nowIso()
+            if (themeId != null && ChatThemes.isValidId(themeId)) {
+                db.execSQL(
+                    "UPDATE conversations SET theme_id = ?, updated_at = ? WHERE id = ?",
+                    arrayOf(themeId, now, conversationId)
+                )
+            }
+            if (disappearingSeconds != null && disappearingSeconds in allowedDisappearingSeconds) {
+                db.execSQL(
+                    "UPDATE conversations SET disappearing_seconds = ?, updated_at = ? WHERE id = ?",
+                    arrayOf<Any>(disappearingSeconds, now, conversationId)
+                )
+            }
         }
 
     // -------------------------------------------------------------------------

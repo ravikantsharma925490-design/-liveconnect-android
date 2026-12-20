@@ -3,12 +3,15 @@ package com.example.data.local
 import android.content.ContentValues
 import android.content.Context
 import android.os.Build
+import com.example.chat.BannedWordsCheck
 import com.example.config.ApiConfig
 import com.example.config.FirebaseClient
 import com.example.config.FirestoreCollections
 import com.example.data.model.DeviceSessionItem
 import com.example.data.model.PendingSignupVerification
 import com.example.data.model.PendingVerificationMode
+import com.example.data.model.SavedLoginHint
+import com.example.data.model.SignupFormPayload
 import com.example.data.model.SocialHandleItem
 import com.example.data.model.UserAccount
 import com.example.data.model.UserProfile
@@ -16,6 +19,8 @@ import com.example.data.model.WarningItem
 import com.example.data.model.defaultSocialHandles
 import com.example.security.CryptoUtils
 import com.example.security.KeyMaterial
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +44,7 @@ import java.util.concurrent.TimeUnit
  */
 class AccountRepository(private val context: Context) {
     private val dbHelper = LiveConnectDatabaseHelper.getInstance(context)
+    private val bannedWords = BannedWordsCheck(context)
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)
@@ -68,13 +74,37 @@ class AccountRepository(private val context: Context) {
             val clean = username.trim().lowercase()
             if (!clean.matches(Regex("^[a-z0-9_]{3,32}$"))) return@withContext false
             val db = dbHelper.readableDatabase
-            val cursor = if (excludeUserId.isNullOrBlank()) {
+            val localFree = if (excludeUserId.isNullOrBlank()) {
                 db.rawQuery("SELECT id FROM profiles WHERE LOWER(username) = ? LIMIT 1", arrayOf(clean))
             } else {
                 db.rawQuery("SELECT id FROM profiles WHERE LOWER(username) = ? AND id != ? LIMIT 1", arrayOf(clean, excludeUserId))
-            }
-            cursor.use { !it.moveToFirst() }
+            }.use { !it.moveToFirst() }
+            if (!localFree) return@withContext false
+            runCatching {
+                val fs = FirebaseClient.getFirestore(context) ?: return@runCatching true
+                val doc = fs.collection(FirestoreCollections.USERNAMES).document(clean).get().await()
+                if (!doc.exists()) true
+                else {
+                    val owner = doc.getString("uid").orEmpty()
+                    !excludeUserId.isNullOrBlank() && owner == excludeUserId
+                }
+            }.getOrDefault(true)
         }
+
+    suspend fun suggestAvailableUsername(base: String): String = withContext(Dispatchers.IO) {
+        val cleaned = base.lowercase()
+            .replace(Regex("[^a-z0-9_]"), "")
+            .trim('_')
+            .ifBlank { "liveuser" }
+            .take(24)
+        val root = if (cleaned.length < 3) "${cleaned}_user" else cleaned
+        if (isUsernameAvailable(root)) return@withContext root
+        repeat(8) { idx ->
+            val candidate = "${root.take(24)}_${(100..9999).random()}"
+            if (idx >= 0 && isUsernameAvailable(candidate)) return@withContext candidate
+        }
+        "${root.take(18)}_${System.currentTimeMillis() % 100000}"
+    }
 
     fun hashPhone(e164Phone: String): String {
         val clean = e164Phone.replace("\\s+".toRegex(), "").trim()
@@ -101,34 +131,114 @@ class AccountRepository(private val context: Context) {
             cursor.use { !it.moveToFirst() }
         }
 
-    // --- OTP & Email Link Verification (respects SMTP_DAILY_OTP_LIMIT = 250) ---
+    // --- Server/Local Precheck + OTP & Email Link Verification (SMTP_DAILY_OTP_LIMIT = 250) ---
 
-    suspend fun startEmailSignupVerification(
-        email: String,
-        password: String,
-        dailyLimit: Int = 250
-    ): Result<PendingSignupVerification> = withContext(Dispatchers.IO) {
-        val cleanEmail = email.trim().lowercase()
+    suspend fun precheckSignup(payload: SignupFormPayload): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanEmail = payload.email.trim().lowercase()
+        val cleanUser = payload.username.trim().lowercase()
+        val cleanName = payload.displayName.trim()
+        val cleanPhone = payload.phoneE164.replace("\\s+".toRegex(), "").trim()
+
         if (!cleanEmail.contains("@") || !cleanEmail.contains(".")) {
             return@withContext Result.failure(IllegalArgumentException("Enter a valid email address."))
         }
-        if (password.length < 8) {
+        if (payload.password.length < 8) {
             return@withContext Result.failure(IllegalArgumentException("Password must be at least 8 characters."))
         }
-        val db = dbHelper.writableDatabase
+        if (cleanName.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Display name is required."))
+        }
+        if (!cleanUser.matches(Regex("^[a-z0-9_]{3,32}$"))) {
+            return@withContext Result.failure(IllegalArgumentException("Username must be 3–32 characters (a-z, 0-9, _)."))
+        }
+        if (payload.age < 18 || payload.age > 120) {
+            return@withContext Result.failure(IllegalArgumentException("You must be 18 or older to join LiveConnect."))
+        }
+        if (!cleanPhone.startsWith("+") || cleanPhone.drop(1).filter(Char::isDigit).length < 7) {
+            return@withContext Result.failure(IllegalArgumentException("Enter a valid phone number with country dial code."))
+        }
+        val textToCheck = "$cleanName $cleanUser ${payload.bio}"
+        if (bannedWords.inspect(textToCheck) is BannedWordsCheck.CheckResult.Blocked) {
+            return@withContext Result.failure(IllegalArgumentException("Name, username, or bio contains a restricted word."))
+        }
+        val db = dbHelper.readableDatabase
         db.rawQuery("SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1", arrayOf(cleanEmail)).use { c ->
             if (c.moveToFirst()) {
                 return@withContext Result.failure(IllegalStateException("An account with this email already exists."))
             }
         }
+        if (!isUsernameAvailable(cleanUser)) {
+            return@withContext Result.failure(IllegalStateException("Username @$cleanUser is already taken. Try a suggestion."))
+        }
+        if (!isPhoneAvailable(cleanPhone)) {
+            return@withContext Result.failure(IllegalStateException("This phone number is already linked to another account."))
+        }
+        // Check Firestore phone claim when reachable
+        val pHash = hashPhone(cleanPhone)
+        val phoneTakenRemote = runCatching {
+            val fs = FirebaseClient.getFirestore(context) ?: return@runCatching false
+            fs.collection(FirestoreCollections.PHONE_CLAIMS).document(pHash).get().await().exists()
+        }.getOrDefault(false)
+        if (phoneTakenRemote) {
+            return@withContext Result.failure(IllegalStateException("This phone number is already registered."))
+        }
+        // Optional backend precheck when reachable
+        runCatching {
+            val body = JSONObject()
+                .put("email", cleanEmail)
+                .put("username", cleanUser)
+                .put("displayName", cleanName)
+                .put("phoneNumber", cleanPhone)
+                .put("age", payload.age)
+                .put("bio", payload.bio)
+                .toString()
+                .toRequestBody("application/json".toMediaType())
+            val req = Request.Builder()
+                .url(ApiConfig.endpoint(context, "/api/auth/precheck"))
+                .post(body)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 400 || resp.code == 409) {
+                    val err = runCatching { JSONObject(resp.body?.string().orEmpty()).optString("error") }.getOrNull()
+                    if (!err.isNullOrBlank()) return@withContext Result.failure(IllegalStateException(err))
+                }
+            }
+        }
+        Result.success(Unit)
+    }
 
+    suspend fun startEmailSignupVerification(
+        email: String,
+        password: String,
+        profilePayload: SignupFormPayload? = null,
+        dailyLimit: Int = 250
+    ): Result<PendingSignupVerification> = withContext(Dispatchers.IO) {
+        val cleanEmail = email.trim().lowercase()
+        if (profilePayload != null) {
+            val pre = precheckSignup(profilePayload)
+            if (pre.isFailure) return@withContext Result.failure(pre.exceptionOrNull()!!)
+        } else {
+            if (!cleanEmail.contains("@") || !cleanEmail.contains(".")) {
+                return@withContext Result.failure(IllegalArgumentException("Enter a valid email address."))
+            }
+            if (password.length < 8) {
+                return@withContext Result.failure(IllegalArgumentException("Password must be at least 8 characters."))
+            }
+            dbHelper.readableDatabase.rawQuery("SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1", arrayOf(cleanEmail)).use { c ->
+                if (c.moveToFirst()) {
+                    return@withContext Result.failure(IllegalStateException("An account with this email already exists."))
+                }
+            }
+        }
+
+        val db = dbHelper.writableDatabase
         val todayPrefix = nowIso().take(10)
         val sentToday = db.rawQuery(
             "SELECT COUNT(*) FROM user_otps WHERE created_at LIKE ?",
             arrayOf("$todayPrefix%")
         ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
 
-        val mode = if (sentToday >= dailyLimit) PendingVerificationMode.Link else PendingVerificationMode.Otp
+        var mode = if (sentToday >= dailyLimit) PendingVerificationMode.Link else PendingVerificationMode.Otp
         val otpCode = if (mode == PendingVerificationMode.Otp) {
             (100000..999999).random().toString()
         } else {
@@ -137,6 +247,26 @@ class AccountRepository(private val context: Context) {
         val otpId = CryptoUtils.generateId("otp")
         val now = nowIso()
         val expiresAt = isoPlusMinutes(10)
+
+        // Best-effort request to backend SMTP endpoint; if backend explicitly reports smtpConfigured=false or limitReached, switch to Link mode.
+        runCatching {
+            val payload = JSONObject()
+                .put("email", cleanEmail)
+                .put("mode", if (mode == PendingVerificationMode.Otp) "otp" else "link")
+            val body = payload.toString().toRequestBody("application/json".toMediaType())
+            val req = Request.Builder()
+                .url(ApiConfig.endpoint(context, "/api/auth/otp/send"))
+                .post(body)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val j = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
+                    if (j?.optString("mode") == "link" || j?.optBoolean("limitReached") == true) {
+                        mode = PendingVerificationMode.Link
+                    }
+                }
+            }
+        }
 
         val values = ContentValues().apply {
             put("id", otpId)
@@ -149,19 +279,6 @@ class AccountRepository(private val context: Context) {
         }
         db.insert("user_otps", null, values)
 
-        // Best-effort real request to backend SMTP endpoint when reachable.
-        runCatching {
-            val payload = JSONObject()
-                .put("email", cleanEmail)
-                .put("mode", if (mode == PendingVerificationMode.Otp) "otp" else "link")
-            val body = payload.toString().toRequestBody("application/json".toMediaType())
-            val req = Request.Builder()
-                .url(ApiConfig.endpoint(context, "/api/auth/otp/send"))
-                .post(body)
-                .build()
-            httpClient.newCall(req).execute().close()
-        }
-
         Result.success(
             PendingSignupVerification(
                 email = cleanEmail,
@@ -170,7 +287,8 @@ class AccountRepository(private val context: Context) {
                 otpId = otpId,
                 expiresAtMillis = System.currentTimeMillis() + 10 * 60_000L,
                 dailyCountUsed = sentToday + 1,
-                dailyLimit = dailyLimit
+                dailyLimit = dailyLimit,
+                profilePayload = profilePayload
             )
         )
     }
@@ -219,27 +337,78 @@ class AccountRepository(private val context: Context) {
         val now = nowIso()
         val metadata = JSONObject().put("provider", "email").toString()
         val pwHash = CryptoUtils.hashPassword(pending.password)
+        val p = pending.profilePayload
+        val cleanPhone = p?.phoneE164?.replace("\\s+".toRegex(), "")?.trim()
+        val phoneHash = if (!cleanPhone.isNullOrBlank()) hashPhone(cleanPhone) else null
 
-        val userValues = ContentValues().apply {
-            put("id", uid)
-            put("email", pending.email)
-            put("password_hash", pwHash)
-            put("email_confirmed", 1)
-            put("user_metadata", metadata)
-            put("status", "active")
-            put("role", "user")
-            put("admin_role", "none")
-            put("is_verified", 0)
-            put("strike_count", 0)
-            put("last_active_at", now)
-            put("created_at", now)
-            put("updated_at", now)
+        db.beginTransaction()
+        try {
+            val userValues = ContentValues().apply {
+                put("id", uid)
+                put("email", pending.email)
+                put("password_hash", pwHash)
+                put("email_confirmed", 1)
+                put("user_metadata", metadata)
+                put("status", "active")
+                put("role", "user")
+                put("admin_role", "none")
+                put("is_verified", 0)
+                put("strike_count", 0)
+                put("last_active_at", now)
+                put("created_at", now)
+                put("updated_at", now)
+            }
+            val userRow = db.insert("users", null, userValues)
+            check(userRow != -1L) { "Could not create user account." }
+
+            if (p != null) {
+                val profValues = ContentValues().apply {
+                    put("id", uid)
+                    put("username", p.username.trim().lowercase())
+                    put("display_name", p.displayName.trim())
+                    put("avatar_url", p.avatarUrl)
+                    put("bio", p.bio.trim().take(300))
+                    put("gender", p.gender.trim())
+                    put("country", p.country.trim())
+                    put("email", pending.email)
+                    put("phone_number", cleanPhone)
+                    if (phoneHash != null) put("phone_hash", phoneHash)
+                    put("age", p.age)
+                    put("is_private", 0)
+                    put("find_friends_enabled", 1)
+                    put("use_my_location", 1)
+                    put("is_online", 1)
+                    put("is_verified", 0)
+                    put("last_seen", now)
+                    put("created_at", now)
+                    put("updated_at", now)
+                }
+                val profRow = db.insert("profiles", null, profValues)
+                check(profRow != -1L) { "Could not create profile record." }
+            }
+            db.setTransactionSuccessful()
+        } catch (t: Throwable) {
+            return@withContext Result.failure(t)
+        } finally {
+            db.endTransaction()
         }
-        db.insert("users", null, userValues)
 
         val sessionToken = createSession(uid)
         val account = getUserById(uid)!!
-        syncPrivateUserToFirestore(uid, pending.email)
+        syncPrivateUserToFirestore(uid, pending.email, cleanPhone, phoneHash, p?.age)
+        if (p != null) {
+            syncPublicProfileToFirestore(
+                uid = uid,
+                username = p.username.trim().lowercase(),
+                displayName = p.displayName.trim(),
+                avatarUrl = p.avatarUrl,
+                bio = p.bio.trim(),
+                gender = p.gender.trim(),
+                country = p.country.trim(),
+                isPrivate = false,
+                phoneHash = phoneHash
+            )
+        }
         Result.success(account to sessionToken)
     }
 
@@ -351,8 +520,175 @@ class AccountRepository(private val context: Context) {
         }
 
         val token = createSession(targetUid)
+        restoreAuthoritativeProfileFromFirestore(targetUid)
         val account = getUserById(targetUid)!!
         Result.success(account to token)
+    }
+
+    // --- Password Reset & 2-Step Email OTP ---
+
+    suspend fun requestPasswordReset(
+        identifier: String,
+        savedHint: SavedLoginHint? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val clean = identifier.trim()
+        if (clean.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Enter your email or username first."))
+        }
+        val db = dbHelper.readableDatabase
+        val resolvedEmail: String? = when {
+            clean.contains("@") -> clean.lowercase()
+            else -> {
+                val uname = clean.lowercase().removePrefix("@")
+                val fromDb = db.rawQuery(
+                    "SELECT u.email FROM profiles p INNER JOIN users u ON u.id = p.id WHERE LOWER(p.username) = ? LIMIT 1",
+                    arrayOf(uname)
+                ).use { if (it.moveToFirst()) it.getString(0) else null }
+                fromDb ?: if (savedHint != null && savedHint.username?.lowercase() == uname) savedHint.email else null
+            }
+        }
+        if (resolvedEmail.isNullOrBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("No email found for \"$clean\". Try entering your email address."))
+        }
+        runCatching { Firebase.auth.sendPasswordResetEmail(resolvedEmail).await() }
+        runCatching {
+            val body = JSONObject().put("email", resolvedEmail).toString()
+                .toRequestBody("application/json".toMediaType())
+            val req = Request.Builder()
+                .url(ApiConfig.endpoint(context, "/api/auth/forgot-password"))
+                .post(body)
+                .build()
+            httpClient.newCall(req).execute().close()
+        }
+        Result.success(resolvedEmail)
+    }
+
+    suspend fun sendTwoStepEmailCode(userId: String, email: String): Result<String> = withContext(Dispatchers.IO) {
+        val cleanEmail = email.trim().lowercase()
+        val otpCode = (100000..999999).random().toString()
+        val otpId = CryptoUtils.generateId("2fa")
+        val now = nowIso()
+        val values = ContentValues().apply {
+            put("id", otpId)
+            put("email", cleanEmail)
+            put("otp_code", CryptoUtils.sha256Hex(otpCode))
+            put("type", "2fa:$userId")
+            put("verified", 0)
+            put("expires_at", isoPlusMinutes(10))
+            put("created_at", now)
+        }
+        dbHelper.writableDatabase.insert("user_otps", null, values)
+        runCatching {
+            val body = JSONObject().put("userId", userId).put("email", cleanEmail).toString()
+                .toRequestBody("application/json".toMediaType())
+            val req = Request.Builder()
+                .url(ApiConfig.endpoint(context, "/api/auth/2fa/send"))
+                .post(body)
+                .build()
+            httpClient.newCall(req).execute().close()
+        }
+        Result.success(otpId)
+    }
+
+    suspend fun verifyTwoStepEmailCode(userId: String, enteredCode: String): Boolean = withContext(Dispatchers.IO) {
+        val clean = enteredCode.filter(Char::isDigit)
+        if (clean.length != 6) return@withContext false
+        val db = dbHelper.writableDatabase
+        val row = db.rawQuery(
+            "SELECT id, otp_code, expires_at, attempts FROM user_otps WHERE type = ? AND verified = 0 ORDER BY created_at DESC LIMIT 1",
+            arrayOf("2fa:$userId")
+        ).use { c ->
+            if (!c.moveToFirst()) null
+            else listOf(c.getString(0), c.getString(1), c.getString(2), c.getInt(3).toString())
+        } ?: return@withContext false
+        val otpId = row[0]
+        if ((row[3].toIntOrNull() ?: 0) >= 5) return@withContext false
+        db.execSQL("UPDATE user_otps SET attempts = attempts + 1 WHERE id = ?", arrayOf(otpId))
+        val expMs = parseIsoMillis(row[2])
+        if (expMs > 0 && System.currentTimeMillis() > expMs) return@withContext false
+        val ok = CryptoUtils.constantTimeEquals(CryptoUtils.sha256Hex(clean), row[1])
+        if (ok) db.execSQL("UPDATE user_otps SET verified = 1 WHERE id = ?", arrayOf(otpId))
+        ok
+    }
+
+    // --- Authoritative Firestore Profile Restore (for fresh SQLite / cross-device sync) ---
+
+    suspend fun restoreAuthoritativeProfileFromFirestore(uid: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val fs = FirebaseClient.getFirestore(context) ?: return@runCatching
+            val pubDoc = fs.collection(FirestoreCollections.PUBLIC_PROFILES).document(uid).get().await()
+            val privDoc = fs.collection(FirestoreCollections.USERS).document(uid)
+                .collection(FirestoreCollections.USER_PRIVATE).document("info").get().await()
+            val db = dbHelper.writableDatabase
+            val now = nowIso()
+
+            if (privDoc.exists()) {
+                val status = privDoc.getString("status")
+                val banReason = privDoc.getString("banReason")
+                val strikeCount = (privDoc.get("strikeCount") as? Number)?.toInt()
+                val isVerified = privDoc.getBoolean("isVerified")
+                val adminRole = privDoc.getString("adminRole")
+                if (!status.isNullOrBlank()) {
+                    db.execSQL(
+                        "UPDATE users SET status = ?, ban_reason = COALESCE(?, ban_reason), strike_count = COALESCE(?, strike_count), is_verified = COALESCE(?, is_verified), admin_role = COALESCE(?, admin_role), updated_at = ? WHERE id = ?",
+                        arrayOf<Any>(
+                            status,
+                            banReason ?: "",
+                            strikeCount ?: 0,
+                            if (isVerified == true) 1 else 0,
+                            adminRole ?: "none",
+                            now,
+                            uid
+                        )
+                    )
+                }
+            }
+
+            if (pubDoc.exists()) {
+                val uname = pubDoc.getString("username").orEmpty().lowercase()
+                val dName = pubDoc.getString("displayName").orEmpty()
+                if (uname.isNotBlank() && dName.isNotBlank()) {
+                    val existing = getProfileById(uid)
+                    val email = privDoc.getString("email") ?: getUserById(uid)?.email.orEmpty()
+                    val phone = privDoc.getString("phoneNumber") ?: existing?.phoneNumber
+                    val phoneHash = privDoc.getString("phoneHash") ?: phone?.let { hashPhone(it) }
+                    val age = (privDoc.get("age") as? Number)?.toInt() ?: existing?.age
+                    val isVerified = pubDoc.getBoolean("isVerified") ?: privDoc.getBoolean("isVerified") ?: existing?.isVerified ?: false
+                    val isPrivate = pubDoc.getBoolean("isPrivate") ?: existing?.isPrivate ?: false
+                    val findFriends = pubDoc.getBoolean("findFriendsEnabled") ?: existing?.findFriendsEnabled ?: true
+                    val useLoc = pubDoc.getBoolean("useMyLocation") ?: existing?.useMyLocation ?: true
+                    val values = ContentValues().apply {
+                        put("id", uid)
+                        put("username", uname)
+                        put("display_name", dName)
+                        put("avatar_url", pubDoc.getString("avatarUrl") ?: existing?.avatarUrl)
+                        put("bio", pubDoc.getString("bio") ?: existing?.bio.orEmpty())
+                        put("gender", pubDoc.getString("gender") ?: existing?.gender)
+                        put("country", pubDoc.getString("country") ?: existing?.country)
+                        put("email", email)
+                        put("phone_number", phone)
+                        if (!phoneHash.isNullOrBlank()) put("phone_hash", phoneHash)
+                        if (age != null) put("age", age)
+                        put("is_private", if (isPrivate) 1 else 0)
+                        put("find_friends_enabled", if (findFriends) 1 else 0)
+                        put("use_my_location", if (useLoc) 1 else 0)
+                        put("is_verified", if (isVerified) 1 else 0)
+                        put("is_online", 1)
+                        put("last_seen", now)
+                        put("created_at", existing?.createdAt?.ifBlank { now } ?: now)
+                        put("updated_at", now)
+                    }
+                    db.insertWithOnConflict("profiles", null, values, android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE)
+                    val bubble = pubDoc.getString("chatBubbleStyle") ?: pubDoc.getString("bubbleStyle")
+                    if (!bubble.isNullOrBlank()) {
+                        db.execSQL(
+                            "INSERT OR REPLACE INTO app_settings (key, value, updated_by, updated_at) VALUES (?, ?, ?, ?)",
+                            arrayOf("chat_bubble_style_$uid", bubble, uid, now)
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // --- Sessions & Devices ---
@@ -530,11 +866,15 @@ class AccountRepository(private val context: Context) {
     ): Result<UserProfile> = withContext(Dispatchers.IO) {
         val cleanName = displayName.trim()
         val cleanUser = username.trim().lowercase()
+        val cleanBio = bio.trim().take(300)
         if (cleanName.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("Display name is required."))
         }
         if (!cleanUser.matches(Regex("^[a-z0-9_]{3,32}$"))) {
             return@withContext Result.failure(IllegalArgumentException("Username must be 3–32 characters (a-z, 0-9, _)."))
+        }
+        if (bannedWords.inspect("$cleanName $cleanUser $cleanBio") is BannedWordsCheck.CheckResult.Blocked) {
+            return@withContext Result.failure(IllegalArgumentException("Display name, username, or bio contains a restricted word."))
         }
         if (!isUsernameAvailable(cleanUser, excludeUserId = userId)) {
             return@withContext Result.failure(IllegalStateException("Username @$cleanUser is already taken."))
@@ -548,6 +888,12 @@ class AccountRepository(private val context: Context) {
         }
 
         val existing = getProfileById(userId)
+        val oldUsername = existing?.username?.lowercase().orEmpty()
+        val resolvedAvatar: String? = when {
+            avatarUrl == null -> existing?.avatarUrl
+            avatarUrl.isBlank() -> null
+            else -> avatarUrl
+        }
         val now = nowIso()
         val phoneHash = if (!cleanPhone.isNullOrBlank()) hashPhone(cleanPhone) else null
         val db = dbHelper.writableDatabase
@@ -555,8 +901,8 @@ class AccountRepository(private val context: Context) {
             put("id", userId)
             put("username", cleanUser)
             put("display_name", cleanName)
-            put("avatar_url", avatarUrl ?: existing?.avatarUrl)
-            put("bio", bio.trim().take(300))
+            if (resolvedAvatar != null) put("avatar_url", resolvedAvatar) else putNull("avatar_url")
+            put("bio", cleanBio)
             put("gender", gender.trim())
             put("country", country.trim())
             put("email", email)
@@ -574,7 +920,20 @@ class AccountRepository(private val context: Context) {
         }
         db.insertWithOnConflict("profiles", null, values, android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE)
 
-        syncPublicProfileToFirestore(userId, cleanUser, cleanName, avatarUrl ?: existing?.avatarUrl, bio, gender, country, existing?.isPrivate == true, phoneHash)
+        if (oldUsername.isNotBlank() && oldUsername != cleanUser) {
+            runCatching {
+                val fs = FirebaseClient.getFirestore(context)
+                fs?.collection(FirestoreCollections.USERNAMES)?.document(oldUsername)?.delete()?.await()
+            }
+        }
+        syncPublicProfileToFirestore(userId, cleanUser, cleanName, resolvedAvatar, cleanBio, gender, country, existing?.isPrivate == true, phoneHash)
+        if (resolvedAvatar == null) {
+            runCatching {
+                val fs = FirebaseClient.getFirestore(context)
+                fs?.collection(FirestoreCollections.PUBLIC_PROFILES)?.document(userId)
+                    ?.update("avatarUrl", FieldValue.delete())?.await()
+            }
+        }
         Result.success(getProfileById(userId)!!)
     }
 
@@ -590,6 +949,19 @@ class AccountRepository(private val context: Context) {
             "UPDATE profiles SET is_private = ?, find_friends_enabled = ?, use_my_location = ?, updated_at = ? WHERE id = ?",
             arrayOf<Any>(if (isPrivate) 1 else 0, if (findFriends) 1 else 0, if (useMyLocation) 1 else 0, now, userId)
         )
+        runCatching {
+            val fs = FirebaseClient.getFirestore(context) ?: return@runCatching
+            fs.collection(FirestoreCollections.PUBLIC_PROFILES).document(userId).set(
+                mapOf(
+                    "isPublic" to true,
+                    "isPrivate" to isPrivate,
+                    "findFriendsEnabled" to findFriends,
+                    "useMyLocation" to useMyLocation,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ),
+                SetOptions.merge()
+            ).await()
+        }
     }
 
     suspend fun updatePhoneNumber(userId: String, newPhoneE164: String): Result<String> =
@@ -762,10 +1134,16 @@ class AccountRepository(private val context: Context) {
 
     // --- Best-effort Firestore Sync (exact collection schema) ---
 
-    private suspend fun syncPrivateUserToFirestore(uid: String, email: String) {
+    private suspend fun syncPrivateUserToFirestore(
+        uid: String,
+        email: String,
+        phoneNumber: String? = null,
+        phoneHash: String? = null,
+        age: Int? = null
+    ) {
         runCatching {
             val fs = FirebaseClient.getFirestore(context) ?: return@runCatching
-            val doc = hashMapOf(
+            val doc = hashMapOf<String, Any>(
                 "id" to uid,
                 "email" to email,
                 "role" to "user",
@@ -776,6 +1154,9 @@ class AccountRepository(private val context: Context) {
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+            if (!phoneNumber.isNullOrBlank()) doc["phoneNumber"] = phoneNumber
+            if (!phoneHash.isNullOrBlank()) doc["phoneHash"] = phoneHash
+            if (age != null) doc["age"] = age
             fs.collection(FirestoreCollections.USERS).document(uid)
                 .collection(FirestoreCollections.USER_PRIVATE).document("info")
                 .set(doc, SetOptions.merge()).await()

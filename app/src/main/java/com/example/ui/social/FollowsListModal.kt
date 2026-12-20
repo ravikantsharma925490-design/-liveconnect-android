@@ -120,6 +120,13 @@ fun FollowsListModal(
                     onValueChange = { search = it },
                     placeholder = { Text("Search username or name") },
                     leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (search.isNotEmpty()) {
+                            IconButton(onClick = { search = "" }) {
+                                Icon(Icons.Outlined.Close, contentDescription = "Clear search")
+                            }
+                        }
+                    },
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -147,7 +154,7 @@ fun FollowsListModal(
                                         .padding(vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    UserAvatar(req.displayName, isOnline = req.isOnline, size = 44.dp)
+                                    UserAvatar(req.displayName, isOnline = req.isOnline, size = 44.dp, avatarUrl = req.avatarUrl)
                                     Spacer(Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -208,7 +215,7 @@ private fun UserListBody(
                     .padding(vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                UserAvatar(card.displayName, isOnline = card.isOnline, size = 44.dp)
+                UserAvatar(card.displayName, isOnline = card.isOnline, size = 44.dp, avatarUrl = card.avatarUrl)
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {

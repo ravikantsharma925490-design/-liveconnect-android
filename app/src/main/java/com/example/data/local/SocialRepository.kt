@@ -37,6 +37,8 @@ class SocialRepository(
 ) {
     private val dbHelper = LiveConnectDatabaseHelper.getInstance(context)
     private val api = SocialApiClient(context, tokenProvider)
+    @Volatile private var lastHydratedUid: String? = null
+    @Volatile private var lastHydratedAtMs: Long = 0L
 
     private fun nowIso(): String = Instant.now().toString()
     private fun compositeId(first: String, second: String): String = "${first}_$second"
@@ -134,7 +136,7 @@ class SocialRepository(
                 while (c.moveToNext()) {
                     val card = readCard(c)
                     if (card.id in blocked) continue
-                    val counts = getFollowCounts(card.id)
+                    val counts = getFollowCounts(card.id, currentUserId)
                     list.add(
                         card.copy(
                             followersCount = counts.followers,
@@ -196,7 +198,7 @@ class SocialRepository(
             val relation = getFollowRelation(currentUserId, found.id)
             // Hide completely if the other user blocked the viewer
             if (relation == FollowRelationState.BlockedByOther) return@withContext null
-            val counts = getFollowCounts(found.id)
+            val counts = getFollowCounts(found.id, currentUserId)
             found.copy(
                 followersCount = counts.followers,
                 followingCount = counts.following,
@@ -209,16 +211,29 @@ class SocialRepository(
     // Follow Graph & Private Account Requests
     // -------------------------------------------------------------------------
 
-    fun getFollowCounts(userId: String): FollowCounts {
+    fun getFollowCounts(userId: String, viewerId: String = userId): FollowCounts {
         val db = dbHelper.readableDatabase
-        val followers = db.rawQuery("SELECT COUNT(*) FROM follows WHERE following_id = ?", arrayOf(userId))
-            .use { if (it.moveToFirst()) it.getInt(0) else 0 }
-        val following = db.rawQuery("SELECT COUNT(*) FROM follows WHERE follower_id = ?", arrayOf(userId))
-            .use { if (it.moveToFirst()) it.getInt(0) else 0 }
+        val blocked = getBlockedIdsBothWays(viewerId)
+        val followers = db.rawQuery("SELECT follower_id FROM follows WHERE following_id = ?", arrayOf(userId))
+            .use { c ->
+                var n = 0
+                while (c.moveToNext()) if (c.getString(0) !in blocked) n++
+                n
+            }
+        val following = db.rawQuery("SELECT following_id FROM follows WHERE follower_id = ?", arrayOf(userId))
+            .use { c ->
+                var n = 0
+                while (c.moveToNext()) if (c.getString(0) !in blocked) n++
+                n
+            }
         val pending = db.rawQuery(
-            "SELECT COUNT(*) FROM follow_requests WHERE target_id = ? AND status = 'pending'",
+            "SELECT requester_id FROM follow_requests WHERE target_id = ? AND status = 'pending'",
             arrayOf(userId)
-        ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+        ).use { c ->
+            var n = 0
+            while (c.moveToNext()) if (c.getString(0) !in blocked) n++
+            n
+        }
         return FollowCounts(followers, following, pending)
     }
 
@@ -268,14 +283,44 @@ class SocialRepository(
                 val currentRel = getFollowRelation(currentUserId, targetId)
                 require(!currentRel.isBlocked) { "Cannot follow a blocked account." }
 
-                val targetPrivate = db.rawQuery(
+                val fs = FirebaseClient.getFirestore(context)
+                val docId = compositeId(currentUserId, targetId)
+
+                // Always read live target privacy from Firestore before acting; fall back to SQLite if offline.
+                val livePrivate = if (fs != null) {
+                    runCatching {
+                        val doc = fs.collection(FirestoreCollections.PUBLIC_PROFILES).document(targetId).get().await()
+                        if (doc.exists()) {
+                            val isPriv = doc.getBoolean("isPrivate") == true
+                            db.execSQL(
+                                "UPDATE profiles SET is_private = ? WHERE id = ?",
+                                arrayOf<Any>(if (isPriv) 1 else 0, targetId)
+                            )
+                            isPriv
+                        } else null
+                    }.getOrNull()
+                } else null
+
+                val targetPrivate = livePrivate ?: db.rawQuery(
                     "SELECT is_private FROM profiles WHERE id = ?",
                     arrayOf(targetId)
                 ).use { if (it.moveToFirst()) it.getInt(0) == 1 else false }
 
                 val now = nowIso()
-                val fs = FirebaseClient.getFirestore(context)
-                val docId = compositeId(currentUserId, targetId)
+
+                // Already following -> self-heal any stale pending request and return current relation
+                if (currentRel == FollowRelationState.Following || currentRel == FollowRelationState.Mutual) {
+                    db.execSQL(
+                        "DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?",
+                        arrayOf(currentUserId, targetId)
+                    )
+                    if (fs != null && isFirebaseSignedIn()) {
+                        runCatching {
+                            fs.collection(FirestoreCollections.FOLLOW_REQUESTS).document(docId).delete().await()
+                        }
+                    }
+                    return@runCatching currentRel
+                }
 
                 if (targetPrivate) {
                     db.execSQL(
@@ -308,19 +353,23 @@ class SocialRepository(
                                 ).await()
                         }
                     }
+                    insertSocialNotification(targetId, currentUserId, "follow_request", "Follow Request", "requested to follow you.")
                     api.followUser(targetId)
                     FollowRelationState.Requested
                 } else {
+                    val wasFollowBack = currentRel == FollowRelationState.FollowBack
                     db.execSQL(
                         "INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)",
                         arrayOf(currentUserId, targetId, now)
                     )
+                    // Self-healing cleanup of any stray pending follow request
                     db.execSQL(
                         "DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?",
                         arrayOf(currentUserId, targetId)
                     )
                     if (fs != null && isFirebaseSignedIn()) {
                         runCatching {
+                            // Keep exact fields matching firestore.rules isValidFollow
                             fs.collection(FirestoreCollections.FOLLOWS)
                                 .document(docId)
                                 .set(
@@ -331,10 +380,28 @@ class SocialRepository(
                                         "createdAt" to FieldValue.serverTimestamp()
                                     )
                                 ).await()
+                            fs.collection(FirestoreCollections.FOLLOW_REQUESTS)
+                                .document(docId)
+                                .delete()
+                                .await()
                         }
                     }
+                    val nextRel = getFollowRelation(currentUserId, targetId)
+                    if (nextRel == FollowRelationState.Mutual) {
+                        ensureMutualDirectConversation(currentUserId, targetId)
+                        insertSocialNotification(targetId, currentUserId, "follow_back", "New Mutual Friend", "followed you back — chat & calls unlocked!")
+                        insertSocialNotification(currentUserId, targetId, "follow_back", "New Mutual Friend", "You and this user now follow each other.")
+                    } else {
+                        insertSocialNotification(
+                            targetId,
+                            currentUserId,
+                            if (wasFollowBack) "follow_back" else "follow",
+                            "New Follower",
+                            "started following you."
+                        )
+                    }
                     api.followUser(targetId)
-                    getFollowRelation(currentUserId, targetId)
+                    nextRel
                 }
             }
         }
@@ -418,10 +485,10 @@ class SocialRepository(
         }
 
     /**
-     * Accepting a private follow request makes the requester follow targetId ONLY.
-     * No chat conversation is created by accepting.
+     * Accepting a private follow request makes requesterId follow currentUserId.
+     * If mutual follow is now complete, auto-creates their deterministic direct chat.
      */
-    suspend fun acceptFollowRequest(currentUserId: String, requesterId: String): Result<Unit> =
+    suspend fun acceptFollowRequest(currentUserId: String, requesterId: String): Result<Boolean> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val db = dbHelper.writableDatabase
@@ -454,8 +521,19 @@ class SocialRepository(
                             .await()
                     }
                 }
+                insertSocialNotification(
+                    requesterId,
+                    currentUserId,
+                    "follow_request_accepted",
+                    "Follow Request Accepted",
+                    "accepted your follow request."
+                )
+                val isMutual = getFollowRelation(currentUserId, requesterId) == FollowRelationState.Mutual
+                if (isMutual) {
+                    ensureMutualDirectConversation(currentUserId, requesterId)
+                }
                 api.acceptFollowRequest(requesterId)
-                Unit
+                isMutual
             }
         }
 
@@ -492,6 +570,119 @@ class SocialRepository(
         }
         api.togglePrivateAccount(false)
         pending.size
+    }
+
+    /**
+     * TTL-throttled, non-destructive hydration of own follows, follow requests, and blocks
+     * from Firestore into SQLite (never wipes local cache on empty/offline results).
+     */
+    suspend fun hydrateSocialGraphFromFirestore(userId: String, force: Boolean = false): Unit =
+        withContext(Dispatchers.IO) {
+            val nowMs = System.currentTimeMillis()
+            if (!force && lastHydratedUid == userId && (nowMs - lastHydratedAtMs) < 60_000L) return@withContext
+            val fs = FirebaseClient.getFirestore(context) ?: return@withContext
+            if (!isFirebaseSignedIn()) return@withContext
+            lastHydratedUid = userId
+            lastHydratedAtMs = nowMs
+            val db = dbHelper.writableDatabase
+            val now = nowIso()
+            runCatching {
+                val followingDocs = fs.collection(FirestoreCollections.FOLLOWS)
+                    .whereEqualTo("followerId", userId).get().await().documents
+                val followerDocs = fs.collection(FirestoreCollections.FOLLOWS)
+                    .whereEqualTo("followingId", userId).get().await().documents
+                (followingDocs + followerDocs).forEach { doc ->
+                    val fId = doc.getString("followerId") ?: return@forEach
+                    val tId = doc.getString("followingId") ?: return@forEach
+                    val ts = doc.getTimestamp("createdAt")?.toDate()?.toInstant()?.toString() ?: now
+                    db.execSQL(
+                        "INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)",
+                        arrayOf(fId, tId, ts)
+                    )
+                }
+
+                val incomingReqs = fs.collection(FirestoreCollections.FOLLOW_REQUESTS)
+                    .whereEqualTo("targetId", userId).get().await().documents
+                val outgoingReqs = fs.collection(FirestoreCollections.FOLLOW_REQUESTS)
+                    .whereEqualTo("requesterId", userId).get().await().documents
+                (incomingReqs + outgoingReqs).forEach { doc ->
+                    val rId = doc.getString("requesterId") ?: return@forEach
+                    val tId = doc.getString("targetId") ?: return@forEach
+                    val ts = doc.getTimestamp("createdAt")?.toDate()?.toInstant()?.toString() ?: now
+                    db.execSQL(
+                        "INSERT OR IGNORE INTO follow_requests (requester_id, target_id, status, created_at) VALUES (?, ?, 'pending', ?)",
+                        arrayOf(rId, tId, ts)
+                    )
+                }
+
+                val myBlocks = fs.collection(FirestoreCollections.BLOCKS)
+                    .whereEqualTo("blockerId", userId).get().await().documents
+                val blockedBy = fs.collection(FirestoreCollections.BLOCKS)
+                    .whereEqualTo("blockedId", userId).get().await().documents
+                (myBlocks + blockedBy).forEach { doc ->
+                    val blocker = doc.getString("blockerId") ?: return@forEach
+                    val blocked = doc.getString("blockedId") ?: return@forEach
+                    val ts = doc.getTimestamp("createdAt")?.toDate()?.toInstant()?.toString() ?: now
+                    db.execSQL(
+                        "INSERT OR IGNORE INTO blocked_users (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
+                        arrayOf(blocker, blocked, ts)
+                    )
+                }
+            }
+        }
+
+    private fun ensureMutualDirectConversation(userA: String, userB: String) {
+        val sorted = listOf(userA, userB).sorted()
+        val convId = "direct_${sorted[0]}_${sorted[1]}"
+        val now = nowIso()
+        val db = dbHelper.writableDatabase
+        runCatching {
+            db.execSQL(
+                "INSERT OR IGNORE INTO conversations (id, type, owner_id, created_at, updated_at) VALUES (?, 'direct', ?, ?, ?)",
+                arrayOf(convId, sorted[0], now, now)
+            )
+            db.execSQL(
+                "INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)",
+                arrayOf(convId, sorted[0], now)
+            )
+            db.execSQL(
+                "INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)",
+                arrayOf(convId, sorted[1], now)
+            )
+        }
+    }
+
+    private fun insertSocialNotification(
+        recipientId: String,
+        actorId: String,
+        type: String,
+        title: String,
+        messageSuffix: String
+    ) {
+        if (recipientId == actorId) return
+        val db = dbHelper.writableDatabase
+        val blocked = getBlockedIdsBothWays(recipientId)
+        if (actorId in blocked) return
+        runCatching {
+            val actorName = db.rawQuery(
+                "SELECT display_name FROM profiles WHERE id = ? LIMIT 1",
+                arrayOf(actorId)
+            ).use { if (it.moveToFirst()) it.getString(0) else null } ?: "Someone"
+            db.execSQL(
+                """INSERT INTO notifications (id, user_id, actor_id, type, title, message, reference_id, is_read, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+                arrayOf(
+                    CryptoUtils.generateId("ntf"),
+                    recipientId,
+                    actorId,
+                    type,
+                    title,
+                    "$actorName $messageSuffix",
+                    actorId,
+                    nowIso()
+                )
+            )
+        }
     }
 
     suspend fun getFollowers(currentUserId: String, profileUserId: String, query: String = ""): List<SocialUserCard> =

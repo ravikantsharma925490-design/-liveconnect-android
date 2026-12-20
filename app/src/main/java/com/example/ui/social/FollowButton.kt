@@ -33,7 +33,7 @@ fun FollowButton(
         FollowRelationState.FollowBack -> "Follow back"
         FollowRelationState.Requested -> "Requested"
         FollowRelationState.Following -> "Following"
-        FollowRelationState.Mutual -> "Mutual"
+        FollowRelationState.Mutual -> "Friends"
         FollowRelationState.BlockedByMe -> "Blocked"
         FollowRelationState.BlockedByOther -> "Unavailable"
     }

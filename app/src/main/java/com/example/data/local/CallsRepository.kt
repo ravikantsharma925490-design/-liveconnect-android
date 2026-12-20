@@ -30,6 +30,10 @@ class CallsRepository(
 ) {
     private val dbHelper = LiveConnectDatabaseHelper.getInstance(context)
     private val api = CallsAndNotificationsApiClient(context, tokenProvider)
+    private val prefs = context.getSharedPreferences("liveconnect_call_device", Context.MODE_PRIVATE)
+    val deviceId: String = prefs.getString("device_id", null)?.takeIf { it.isNotBlank() }
+        ?: CryptoUtils.generateId("and").also { prefs.edit().putString("device_id", it).apply() }
+
     private fun nowIso(): String = Instant.now().toString()
     private fun isFirebaseSignedIn(): Boolean = FirebaseAuth.getInstance().currentUser != null
 
@@ -65,8 +69,8 @@ class CallsRepository(
                 """INSERT INTO calls
                    (id, caller_id, callee_id, call_type, status, room_name, caller_device_id, callee_device_id,
                     started_at, answered_at, ended_at, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, 'calling', ?, 'android', NULL, ?, NULL, NULL, ?, ?)""",
-                arrayOf<Any>(callId, callerId, calleeId, callType.wire, roomName, now, now, now)
+                   VALUES (?, ?, ?, ?, 'calling', ?, ?, NULL, ?, NULL, NULL, ?, ?)""",
+                arrayOf<Any>(callId, callerId, calleeId, callType.wire, roomName, deviceId, now, now, now)
             )
 
             // Sync to Firestore matching isValidCall exactly
@@ -76,7 +80,7 @@ class CallsRepository(
                     "id" to callId,
                     "callerId" to callerId,
                     "calleeId" to calleeId,
-                    "callerDeviceId" to "android",
+                    "callerDeviceId" to deviceId.take(128),
                     "callerDisplayName" to callerDisplayName.take(80),
                     "callerUsername" to callerUsername.take(32),
                     "callType" to callType.wire,
@@ -89,6 +93,9 @@ class CallsRepository(
                 if (peer != null) {
                     payload["calleeDisplayName"] = peer.displayName.take(80)
                     payload["calleeUsername"] = peer.username.take(32)
+                    if (!peer.avatarUrl.isNullOrBlank()) {
+                        payload["calleeAvatarUrl"] = peer.avatarUrl.take(1024)
+                    }
                 }
                 runCatching {
                     fs.collection(FirestoreCollections.CALLS).document(callId).set(payload).await()
@@ -116,6 +123,67 @@ class CallsRepository(
     }
 
     /**
+     * Upserts a remote Firestore call snapshot into local SQLite so outgoing/incoming history
+     * updates in real time across devices.
+     */
+    suspend fun upsertCallFromRemote(
+        callId: String,
+        callerId: String,
+        calleeId: String,
+        callType: CallType,
+        status: CallStatus,
+        roomName: String,
+        callerDeviceId: String?,
+        calleeDeviceId: String?,
+        startedAtIso: String,
+        answeredAtIso: String?,
+        endedAtIso: String?,
+        peerUserId: String,
+        peerDisplayName: String?,
+        peerUsername: String?,
+        peerAvatarUrl: String?
+    ) = withContext(Dispatchers.IO) {
+        val db = dbHelper.writableDatabase
+        val now = nowIso()
+        db.execSQL(
+            """INSERT OR REPLACE INTO calls
+               (id, caller_id, callee_id, call_type, status, room_name, caller_device_id, callee_device_id,
+                started_at, answered_at, ended_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            arrayOf<Any?>(
+                callId, callerId, calleeId, callType.wire, status.wire, roomName,
+                callerDeviceId, calleeDeviceId, startedAtIso, answeredAtIso, endedAtIso,
+                startedAtIso, now
+            )
+        )
+        if (!peerDisplayName.isNullOrBlank() || !peerUsername.isNullOrBlank()) {
+            val hasRow = db.rawQuery("SELECT 1 FROM profiles WHERE id = ? LIMIT 1", arrayOf(peerUserId))
+                .use { it.moveToFirst() }
+            if (!hasRow) {
+                db.execSQL(
+                    """INSERT OR IGNORE INTO profiles
+                       (id, display_name, username, avatar_url, is_online, is_verified, updated_at)
+                       VALUES (?, ?, ?, ?, 0, 0, ?)""",
+                    arrayOf<Any?>(
+                        peerUserId,
+                        peerDisplayName ?: "LiveConnect User",
+                        peerUsername.orEmpty(),
+                        peerAvatarUrl,
+                        now
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun markDeletedLocally(userId: String, callId: String) = withContext(Dispatchers.IO) {
+        dbHelper.writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO deleted_calls (user_id, call_id, deleted_at) VALUES (?, ?, ?)",
+            arrayOf(userId, callId, nowIso())
+        )
+    }
+
+    /**
      * Updates call status respecting terminal-state lock: once ended/rejected/cancelled/missed/failed,
      * no further state transitions are permitted.
      */
@@ -126,29 +194,32 @@ class CallsRepository(
     ): Boolean = withContext(Dispatchers.IO) {
         val db = dbHelper.writableDatabase
         val currentRaw = db.rawQuery("SELECT status FROM calls WHERE id = ?", arrayOf(callId))
-            .use { if (it.moveToFirst()) it.getString(0) else null } ?: return@withContext false
-        val current = CallStatus.fromWire(currentRaw)
-        if (current.isTerminal) return@withContext false
+            .use { if (it.moveToFirst()) it.getString(0) else null }
+        if (currentRaw != null && CallStatus.fromWire(currentRaw).isTerminal) {
+            return@withContext false
+        }
 
         val now = nowIso()
-        when {
-            newStatus == CallStatus.ACCEPTED || newStatus == CallStatus.CONNECTED -> {
-                db.execSQL(
-                    "UPDATE calls SET status = ?, answered_at = COALESCE(answered_at, ?), updated_at = ? WHERE id = ?",
-                    arrayOf(newStatus.wire, now, now, callId)
-                )
-            }
-            newStatus.isTerminal -> {
-                db.execSQL(
-                    "UPDATE calls SET status = ?, ended_at = ?, updated_at = ? WHERE id = ?",
-                    arrayOf(newStatus.wire, now, now, callId)
-                )
-            }
-            else -> {
-                db.execSQL(
-                    "UPDATE calls SET status = ?, updated_at = ? WHERE id = ?",
-                    arrayOf(newStatus.wire, now, callId)
-                )
+        if (currentRaw != null) {
+            when {
+                newStatus == CallStatus.ACCEPTED || newStatus == CallStatus.CONNECTED -> {
+                    db.execSQL(
+                        "UPDATE calls SET status = ?, callee_device_id = ?, answered_at = COALESCE(answered_at, ?), updated_at = ? WHERE id = ?",
+                        arrayOf(newStatus.wire, deviceId, now, now, callId)
+                    )
+                }
+                newStatus.isTerminal -> {
+                    db.execSQL(
+                        "UPDATE calls SET status = ?, ended_at = ?, updated_at = ? WHERE id = ?",
+                        arrayOf(newStatus.wire, now, now, callId)
+                    )
+                }
+                else -> {
+                    db.execSQL(
+                        "UPDATE calls SET status = ?, updated_at = ? WHERE id = ?",
+                        arrayOf(newStatus.wire, now, callId)
+                    )
+                }
             }
         }
 
@@ -160,7 +231,7 @@ class CallsRepository(
             )
             if (newStatus == CallStatus.ACCEPTED || newStatus == CallStatus.CONNECTED) {
                 updates["answeredAt"] = FieldValue.serverTimestamp()
-                updates["calleeDeviceId"] = "android"
+                updates["calleeDeviceId"] = deviceId.take(128)
             }
             if (newStatus.isTerminal) {
                 updates["endedBy"] = actorId
@@ -256,11 +327,23 @@ class CallsRepository(
         val history = listCallHistory(userId)
         val now = nowIso()
         val db = dbHelper.writableDatabase
+        val fs = FirebaseClient.getFirestore(context)
+        val signedIn = fs != null && isFirebaseSignedIn()
         for (rec in history) {
             db.execSQL(
                 "INSERT OR REPLACE INTO deleted_calls (user_id, call_id, deleted_at) VALUES (?, ?, ?)",
                 arrayOf(userId, rec.id, now)
             )
+            if (signedIn && fs != null) {
+                runCatching {
+                    fs.collection(FirestoreCollections.USERS)
+                        .document(userId)
+                        .collection(FirestoreCollections.USER_DELETED_CALLS)
+                        .document(rec.id)
+                        .set(mapOf("callId" to rec.id, "deletedAt" to FieldValue.serverTimestamp()))
+                        .await()
+                }
+            }
         }
         api.clearAllCallsForMe()
     }

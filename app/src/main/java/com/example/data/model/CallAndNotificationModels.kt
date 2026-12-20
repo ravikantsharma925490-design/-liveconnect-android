@@ -134,6 +134,7 @@ data class CallEndedSummary(
     val peerUserId: String,
     val peerDisplayName: String,
     val peerUsername: String,
+    val peerAvatarUrl: String? = null,
     val callType: CallType,
     val endStatus: CallStatus,
     val durationSec: Int,

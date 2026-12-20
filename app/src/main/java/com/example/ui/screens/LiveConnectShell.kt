@@ -30,13 +30,20 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.DarkMode
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SupportAgent
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,6 +58,10 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.CheckState
 import com.example.data.model.SocialHandleItem
+import com.example.i18n.LanguageCatalog
 import com.example.i18n.t
 import com.example.ui.components.BrandLogo
 import com.example.ui.components.EmptyState
@@ -162,6 +174,9 @@ fun LiveConnectShell(
     onOpenOfficialChat: () -> Unit = {},
     topAnnouncement: AnnouncementItem? = null,
     onDismissAnnouncement: (String) -> Unit = {},
+    onOpenLanguagePicker: () -> Unit = {},
+    showAdminButton: Boolean = false,
+    onOpenAdminPanel: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(enabled = state.selectedTab != LiveConnectTab.Messages) {
@@ -343,10 +358,100 @@ fun LiveConnectShell(
                             modifier = Modifier.testTag(tab.testTag)
                         )
                     }
+                    Spacer(modifier = Modifier.weight(1f))
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                        modifier = Modifier.width(36.dp).padding(vertical = 8.dp)
+                    )
+                    IconButton(
+                        onClick = onOpenOfficialChat,
+                        modifier = Modifier.testTag("rail_official_chat_button")
+                    ) {
+                        if (officialUnreadCount > 0) {
+                            BadgedBox(badge = { Badge { Text("${officialUnreadCount.coerceAtMost(99)}") } }) {
+                                Icon(
+                                    imageVector = Icons.Outlined.SupportAgent,
+                                    contentDescription = t("nav.official", "Official Chat"),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.SupportAgent,
+                                contentDescription = t("nav.official", "Official Chat"),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = onOpenLanguagePicker,
+                        modifier = Modifier.testTag("rail_language_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Language,
+                            contentDescription = t("settings.language", "App Language"),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onToggleTheme,
+                        modifier = Modifier.testTag("rail_theme_toggle_button")
+                    ) {
+                        Icon(
+                            imageVector = if (state.isDarkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
+                            contentDescription = stringResource(id = R.string.cd_toggle_theme),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.testTag("rail_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = t("settings.title", "Settings"),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    if (showAdminButton) {
+                        IconButton(
+                            onClick = onOpenAdminPanel,
+                            modifier = Modifier.testTag("rail_admin_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.AdminPanelSettings,
+                                contentDescription = t("nav.admin", "Admin"),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
                 }
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                    ShellTopBar(state.selectedTab, state.isDarkTheme, overallStatusColor, notificationsState.unreadCount, onOpenNotifications, onOpenAddFriends, onToggleTheme, onOpenStatusSheet)
+                    ShellTopBar(
+                        activeTab = state.selectedTab,
+                        isDarkTheme = state.isDarkTheme,
+                        languageCode = state.languageCode,
+                        statusDotColor = overallStatusColor,
+                        unreadNotifications = notificationsState.unreadCount,
+                        officialUnreadCount = officialUnreadCount,
+                        showAdminButton = showAdminButton,
+                        onOpenNotifications = onOpenNotifications,
+                        onOpenOfficialChat = onOpenOfficialChat,
+                        onOpenAddFriends = onOpenAddFriends,
+                        onOpenLanguagePicker = onOpenLanguagePicker,
+                        onToggleTheme = onToggleTheme,
+                        onOpenStatusSheet = onOpenStatusSheet,
+                        onOpenSettings = onOpenSettings,
+                        onOpenAdminPanel = onOpenAdminPanel
+                    )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     if (showPushBanner && !notificationsState.pushBannerDismissed) {
                         PushPermissionBanner(onPermissionResult = onPushPermissionResult, onDismiss = onDismissPushBanner)
@@ -372,7 +477,23 @@ fun LiveConnectShell(
                             .background(MaterialTheme.colorScheme.surface)
                             .statusBarsPadding()
                     ) {
-                        ShellTopBar(state.selectedTab, state.isDarkTheme, overallStatusColor, notificationsState.unreadCount, onOpenNotifications, onOpenAddFriends, onToggleTheme, onOpenStatusSheet)
+                        ShellTopBar(
+                            activeTab = state.selectedTab,
+                            isDarkTheme = state.isDarkTheme,
+                            languageCode = state.languageCode,
+                            statusDotColor = overallStatusColor,
+                            unreadNotifications = notificationsState.unreadCount,
+                            officialUnreadCount = officialUnreadCount,
+                            showAdminButton = showAdminButton,
+                            onOpenNotifications = onOpenNotifications,
+                            onOpenOfficialChat = onOpenOfficialChat,
+                            onOpenAddFriends = onOpenAddFriends,
+                            onOpenLanguagePicker = onOpenLanguagePicker,
+                            onToggleTheme = onToggleTheme,
+                            onOpenStatusSheet = onOpenStatusSheet,
+                            onOpenSettings = onOpenSettings,
+                            onOpenAdminPanel = onOpenAdminPanel
+                        )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         if (showPushBanner && !notificationsState.pushBannerDismissed) {
                             PushPermissionBanner(onPermissionResult = onPushPermissionResult, onDismiss = onDismissPushBanner)
@@ -483,18 +604,28 @@ fun LiveConnectShell(
 private fun ShellTopBar(
     activeTab: LiveConnectTab,
     isDarkTheme: Boolean,
+    languageCode: String,
     statusDotColor: Color,
     unreadNotifications: Int,
+    officialUnreadCount: Int,
+    showAdminButton: Boolean,
     onOpenNotifications: () -> Unit,
+    onOpenOfficialChat: () -> Unit,
     onOpenAddFriends: () -> Unit,
+    onOpenLanguagePicker: () -> Unit,
     onToggleTheme: () -> Unit,
-    onOpenStatusSheet: () -> Unit
+    onOpenStatusSheet: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenAdminPanel: () -> Unit
 ) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val activeLanguage = remember(languageCode) { LanguageCatalog.byCode(languageCode) }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(64.dp)
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         BrandLogo(size = 34.dp)
@@ -520,7 +651,7 @@ private fun ShellTopBar(
                 BadgedBox(badge = { Badge { Text("${unreadNotifications.coerceAtMost(99)}") } }) {
                     Icon(
                         imageVector = Icons.Outlined.Notifications,
-                        contentDescription = "Notifications",
+                        contentDescription = t("nav.notifications", "Notifications"),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(22.dp)
                     )
@@ -528,35 +659,28 @@ private fun ShellTopBar(
             } else {
                 Icon(
                     imageVector = Icons.Outlined.Notifications,
-                    contentDescription = "Notifications",
+                    contentDescription = t("nav.notifications", "Notifications"),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(22.dp)
                 )
             }
         }
-        IconButton(onClick = onOpenAddFriends, modifier = Modifier.testTag("open_add_friends_button")) {
-            Icon(
-                imageVector = Icons.Outlined.PersonAdd,
-                contentDescription = "Add Friends",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(23.dp)
-            )
-        }
-        IconButton(onClick = onOpenStatusSheet, modifier = Modifier.testTag("foundation_status_button")) {
-            Box(contentAlignment = Alignment.Center) {
+        IconButton(onClick = onOpenOfficialChat, modifier = Modifier.testTag("open_official_chat_button")) {
+            if (officialUnreadCount > 0) {
+                BadgedBox(badge = { Badge { Text("${officialUnreadCount.coerceAtMost(99)}") } }) {
+                    Icon(
+                        imageVector = Icons.Outlined.SupportAgent,
+                        contentDescription = t("nav.official", "Official Chat"),
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            } else {
                 Icon(
-                    imageVector = Icons.Outlined.MonitorHeart,
-                    contentDescription = stringResource(id = R.string.cd_foundation_status),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    imageVector = Icons.Outlined.SupportAgent,
+                    contentDescription = t("nav.official", "Official Chat"),
+                    tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(22.dp)
-                )
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(statusDotColor)
-                        .border(1.dp, MaterialTheme.colorScheme.surface, CircleShape)
                 )
             }
         }
@@ -567,6 +691,91 @@ private fun ShellTopBar(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(22.dp)
             )
+        }
+        Box {
+            IconButton(onClick = { menuExpanded = true }, modifier = Modifier.testTag("header_more_button")) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Outlined.MoreVert,
+                        contentDescription = "More options",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(statusDotColor)
+                            .border(1.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                    )
+                }
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false }
+            ) {
+                DropdownMenuItem(
+                    text = { Text(t("nav.add_friends", "Add Friends")) },
+                    leadingIcon = { Icon(Icons.Outlined.PersonAdd, contentDescription = null) },
+                    onClick = {
+                        menuExpanded = false
+                        onOpenAddFriends()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("${t("settings.language", "Language")} (${activeLanguage.nativeName})") },
+                    leadingIcon = { Icon(Icons.Outlined.Language, contentDescription = null) },
+                    onClick = {
+                        menuExpanded = false
+                        onOpenLanguagePicker()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text(t("common.system_status", "System Status")) },
+                    leadingIcon = {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Outlined.MonitorHeart, contentDescription = null)
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(statusDotColor)
+                            )
+                        }
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onOpenStatusSheet()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text(t("settings.title", "Settings")) },
+                    leadingIcon = { Icon(Icons.Outlined.Settings, contentDescription = null) },
+                    onClick = {
+                        menuExpanded = false
+                        onOpenSettings()
+                    }
+                )
+                if (showAdminButton) {
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text(t("nav.admin", "Admin Panel"), color = MaterialTheme.colorScheme.primary) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Outlined.AdminPanelSettings,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onOpenAdminPanel()
+                        }
+                    )
+                }
+            }
         }
     }
 }

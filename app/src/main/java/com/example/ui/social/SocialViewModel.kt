@@ -89,6 +89,7 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
         if (userChanged) {
             viewModelScope.launch {
                 repo.syncPublicProfilesFromFirestore()
+                repo.hydrateSocialGraphFromFirestore(userId)
                 refreshMySocialData()
                 runSearch(_state.value.searchQuery)
                 // Handle any queued deep link that arrived while logged out
@@ -261,8 +262,12 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
         val uid = activeUserId ?: return
         viewModelScope.launch {
             repo.acceptFollowRequest(uid, requesterId).fold(
-                onSuccess = {
-                    toast("Follow request accepted", ToastTone.Success)
+                onSuccess = { isMutual ->
+                    toast(
+                        if (isMutual) "Accepted! You're now mutual friends — chat unlocked."
+                        else "Follow request accepted",
+                        ToastTone.Success
+                    )
                     refreshMySocialData()
                     _state.value.followsModalUserId?.let { reloadFollowsModal(it) }
                 },

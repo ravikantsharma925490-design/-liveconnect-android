@@ -242,6 +242,8 @@ class MainActivity : ComponentActivity() {
                                     isBusy = state.isAuthBusy,
                                     errorMessage = state.authError,
                                     onSubmit = viewModel::verifyTwoStepLogin,
+                                    onResendCode = viewModel::resendTwoStepCode,
+                                    onGoogleReverify = viewModel::reverifyGoogleForTwoStep,
                                     onCancel = viewModel::cancelTwoStepChallenge
                                 )
                             }
@@ -253,7 +255,11 @@ class MainActivity : ComponentActivity() {
                                     savedLoginHint = state.savedLoginHint,
                                     onOpenLanguagePicker = viewModel::openLanguagePicker,
                                     onLogin = viewModel::loginWithPassword,
-                                    onStartSignup = viewModel::startSignup,
+                                    onStartSignupFull = viewModel::startSignupFull,
+                                    onCheckUsername = { u -> viewModel.accountRepo.isUsernameAvailable(u) },
+                                    onSuggestUsername = { base -> viewModel.accountRepo.suggestAvailableUsername(base) },
+                                    onForgotPassword = viewModel::forgotPassword,
+                                    onClearSavedHint = viewModel::clearSavedLoginHint,
                                     onContinueGoogle = viewModel::continueWithGoogle,
                                     onContinuePasskey = viewModel::signInWithPasskeyHint,
                                     onClearError = viewModel::clearAuthError
@@ -293,6 +299,7 @@ class MainActivity : ComponentActivity() {
                                         session = call,
                                         onToggleMute = callsVm::toggleMute,
                                         onSelectRoute = callsVm::setAudioRoute,
+                                        onSwitchToVideo = callsVm::switchToVideo,
                                         onEndCall = callsVm::cancelOrEndActiveCall
                                     )
                                 }
@@ -585,7 +592,10 @@ class MainActivity : ComponentActivity() {
                                     officialUnreadCount = adminState.officialUnreadCount,
                                     onOpenOfficialChat = adminVm::openOfficialChat,
                                     topAnnouncement = adminState.announcements.firstOrNull(),
-                                    onDismissAnnouncement = adminVm::dismissAnnouncement
+                                    onDismissAnnouncement = adminVm::dismissAnnouncement,
+                                    onOpenLanguagePicker = viewModel::openLanguagePicker,
+                                    showAdminButton = adminState.availableRole != com.example.data.model.AdminRole.NONE,
+                                    onOpenAdminPanel = adminVm::openAdminPanel
                                 )
                             }
                         }

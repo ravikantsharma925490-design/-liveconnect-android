@@ -22,8 +22,8 @@ val SoftSnow = Color(0xFFF1F5F9)
 val SlateMuted = Color(0xFF94A3B8)
 val SlateSubtle = Color(0xFF64748B)
 
-// Light theme palette
-val CloudCanvas = Color(0xFFF6F8FC)
+// Light theme palette (anchored at #FAFAFA)
+val CloudCanvas = Color(0xFFFAFAFA)
 val CloudSurface = Color(0xFFFFFFFF)
 val CloudSurfaceContainerLow = Color(0xFFF1F5F9)
 val CloudSurfaceContainer = Color(0xFFE9EFF8)

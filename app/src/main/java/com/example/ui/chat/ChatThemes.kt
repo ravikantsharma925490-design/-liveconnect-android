@@ -441,4 +441,6 @@ object ChatThemes {
     private val BY_ID: Map<String, ChatThemeConfig> = ALL.associateBy { it.id }
 
     fun get(id: String?): ChatThemeConfig = BY_ID[id] ?: ALL.first()
+
+    fun isValidId(id: String?): Boolean = !id.isNullOrBlank() && BY_ID.containsKey(id)
 }

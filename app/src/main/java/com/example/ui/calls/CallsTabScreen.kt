@@ -158,7 +158,7 @@ fun CallsTabScreen(
                                     .testTag("call_row_${rec.id}"),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                UserAvatar(displayName = rec.peerDisplayName, size = 48.dp)
+                                UserAvatar(displayName = rec.peerDisplayName, avatarUrl = rec.peerAvatarUrl, size = 48.dp)
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -194,8 +194,9 @@ fun CallsTabScreen(
                                             else -> "Incoming"
                                         }
                                         val durPart = if (rec.durationSec > 0) " · ${formatCallDuration(rec.durationSec)}" else ""
+                                        val typePart = if (rec.callType == CallType.VIDEO) "Video" else "Audio"
                                         Text(
-                                            "$dirText · ${formatConversationTime(rec.startedAt)}$durPart",
+                                            "$dirText $typePart · ${formatConversationTime(rec.startedAt)}$durPart",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = if (isMissed) StatusError else MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -331,7 +332,7 @@ private fun NewCallPickerModal(
                                 .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            UserAvatar(displayName = u.displayName, isOnline = u.isOnline, size = 44.dp)
+                            UserAvatar(displayName = u.displayName, avatarUrl = u.avatarUrl, isOnline = u.isOnline, size = 44.dp)
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(u.displayName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)

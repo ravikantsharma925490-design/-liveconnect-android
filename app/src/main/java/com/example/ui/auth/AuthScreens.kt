@@ -25,12 +25,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.AlternateEmail
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MarkEmailRead
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -66,6 +68,7 @@ import com.example.data.model.PendingSignupVerification
 import com.example.data.model.PendingTwoStepChallenge
 import com.example.data.model.PendingVerificationMode
 import com.example.data.model.SavedLoginHint
+import com.example.data.model.SignupFormPayload
 import com.example.i18n.LanguageCatalog
 import com.example.i18n.t
 import com.example.ui.components.BrandLogo
@@ -79,7 +82,11 @@ fun AuthScreen(
     savedLoginHint: SavedLoginHint?,
     onOpenLanguagePicker: () -> Unit,
     onLogin: (identifier: String, password: String) -> Unit,
-    onStartSignup: (email: String, password: String) -> Unit,
+    onStartSignupFull: (SignupFormPayload) -> Unit,
+    onCheckUsername: suspend (String) -> Boolean,
+    onSuggestUsername: suspend (String) -> String,
+    onForgotPassword: (String) -> Unit,
+    onClearSavedHint: () -> Unit,
     onContinueGoogle: (android.content.Context) -> Unit,
     onContinuePasskey: () -> Unit,
     onClearError: () -> Unit
@@ -89,6 +96,7 @@ fun AuthScreen(
     var identifier by remember { mutableStateOf(savedLoginHint?.email ?: "") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
+    var showForgotDialog by remember { mutableStateOf(false) }
     val langEntry = LanguageCatalog.byCode(languageCode)
 
     Box(
@@ -185,9 +193,16 @@ fun AuthScreen(
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(savedLoginHint.displayName, style = MaterialTheme.typography.titleSmall)
-                            Text(savedLoginHint.email, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                savedLoginHint.username?.let { "@$it · ${savedLoginHint.email}" } ?: savedLoginHint.email,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                         Text("Quick login", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        IconButton(onClick = onClearSavedHint) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Remove saved account", modifier = Modifier.size(18.dp))
+                        }
                     }
                 }
                 Spacer(Modifier.height(14.dp))
@@ -225,82 +240,86 @@ fun AuthScreen(
                         ) { isSignup = true; onClearError() }
                     }
 
-                    OutlinedTextField(
-                        value = identifier,
-                        onValueChange = { identifier = it; onClearError() },
-                        label = {
-                            Text(
-                                if (isSignup) t("auth.email", "Email address")
-                                else t("auth.identifier", "Email, username or phone")
-                            )
-                        },
-                        leadingIcon = { Icon(Icons.Outlined.AlternateEmail, contentDescription = null) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = if (isSignup) KeyboardType.Email else KeyboardType.Text
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth().testTag("auth_identifier_input")
-                    )
-
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it; onClearError() },
-                        label = { Text(t("auth.password", "Password")) },
-                        leadingIcon = { Icon(Icons.Outlined.Lock, contentDescription = null) },
-                        trailingIcon = {
-                            IconButton(
-                                onClick = { passwordVisible = !passwordVisible },
-                                modifier = Modifier.testTag("auth_password_toggle")
-                            ) {
-                                Icon(
-                                    imageVector = if (passwordVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                                    contentDescription = if (passwordVisible) "Hide password" else "Show password"
-                                )
-                            }
-                        },
-                        supportingText = {
-                            if (isSignup) Text("Minimum 8 characters. Stored hashed, never plain text.")
-                        },
-                        visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth().testTag("auth_password_input")
-                    )
-
-                    if (!errorMessage.isNullOrBlank()) {
-                        Text(
-                            text = errorMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.fillMaxWidth()
+                    if (isSignup) {
+                        SignupInlineForm(
+                            isBusy = isBusy,
+                            errorMessage = errorMessage,
+                            onCheckUsername = onCheckUsername,
+                            onSuggestUsername = onSuggestUsername,
+                            onSubmit = onStartSignupFull,
+                            onClearError = onClearError
                         )
-                    }
+                    } else {
+                        OutlinedTextField(
+                            value = identifier,
+                            onValueChange = { identifier = it; onClearError() },
+                            label = { Text(t("auth.identifier", "Email, username or phone")) },
+                            leadingIcon = { Icon(Icons.Outlined.AlternateEmail, contentDescription = null) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().testTag("auth_identifier_input")
+                        )
 
-                    Button(
-                        onClick = {
-                            if (isSignup) onStartSignup(identifier, password)
-                            else onLogin(identifier, password)
-                        },
-                        enabled = !isBusy && identifier.isNotBlank() && password.length >= if (isSignup) 8 else 1,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth().height(50.dp).testTag("auth_submit_button")
-                    ) {
-                        if (isBusy) {
-                            CircularProgressIndicator(
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        } else {
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it; onClearError() },
+                            label = { Text(t("auth.password", "Password")) },
+                            leadingIcon = { Icon(Icons.Outlined.Lock, contentDescription = null) },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = { passwordVisible = !passwordVisible },
+                                    modifier = Modifier.testTag("auth_password_toggle")
+                                ) {
+                                    Icon(
+                                        imageVector = if (passwordVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                        contentDescription = if (passwordVisible) "Hide password" else "Show password"
+                                    )
+                                }
+                            },
+                            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().testTag("auth_password_input")
+                        )
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TextButton(
+                                onClick = { showForgotDialog = true },
+                                modifier = Modifier.testTag("auth_forgot_password_button")
+                            ) {
+                                Text("Forgot password?", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+
+                        if (!errorMessage.isNullOrBlank()) {
                             Text(
-                                text = if (isSignup) t("auth.signup", "Create Account") else t("auth.login", "Log In"),
-                                style = MaterialTheme.typography.labelLarge
+                                text = errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.fillMaxWidth()
                             )
+                        }
+
+                        Button(
+                            onClick = { onLogin(identifier, password) },
+                            enabled = !isBusy && identifier.isNotBlank() && password.isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().height(50.dp).testTag("auth_submit_button")
+                        ) {
+                            if (isBusy) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
+                                Text(text = t("auth.login", "Log In"), style = MaterialTheme.typography.labelLarge)
+                            }
                         }
                     }
 
@@ -339,6 +358,45 @@ fun AuthScreen(
             }
             Spacer(Modifier.height(24.dp))
         }
+    }
+
+    if (showForgotDialog) {
+        var resetInput by remember { mutableStateOf(identifier.ifBlank { savedLoginHint?.email.orEmpty() }) }
+        AlertDialog(
+            onDismissRequest = { showForgotDialog = false },
+            title = { Text("Reset password") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Enter your email address or saved username to receive a password reset link.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = resetInput,
+                        onValueChange = { resetInput = it },
+                        label = { Text("Email or username") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("forgot_password_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showForgotDialog = false
+                        onForgotPassword(resetInput)
+                    },
+                    enabled = resetInput.isNotBlank(),
+                    modifier = Modifier.testTag("forgot_password_send_button")
+                ) {
+                    Text("Send reset link")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showForgotDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 }
 
@@ -475,10 +533,22 @@ fun TwoStepChallengeScreen(
     isBusy: Boolean,
     errorMessage: String?,
     onSubmit: (codeOrPassword: String, useBackupCode: Boolean) -> Unit,
+    onResendCode: () -> Unit = {},
+    onGoogleReverify: (android.content.Context) -> Unit = {},
     onCancel: () -> Unit
 ) {
+    val context = LocalContext.current
     var input by remember { mutableStateOf("") }
     var useBackup by remember { mutableStateOf(false) }
+    var cooldown by remember { mutableIntStateOf(60) }
+
+    LaunchedEffect(challenge.challengeId) {
+        cooldown = 60
+        while (cooldown > 0) {
+            delay(1000L)
+            cooldown--
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -498,7 +568,7 @@ fun TwoStepChallengeScreen(
         ) {
             Column(
                 modifier = Modifier.padding(22.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Icon(Icons.Outlined.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp))
@@ -509,7 +579,7 @@ fun TwoStepChallengeScreen(
                     } else when (challenge.method) {
                         "totp" -> "Enter the 6-digit code from your Authenticator app."
                         "password" -> "Enter your account password to finish signing in."
-                        else -> "Enter the 6-digit email verification code sent to ${challenge.email}."
+                        else -> "Enter the 6-digit verification code sent to ${challenge.email}."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -541,9 +611,36 @@ fun TwoStepChallengeScreen(
                 ) {
                     Text("Verify")
                 }
+                if (challenge.provider == "google") {
+                    OutlinedButton(
+                        onClick = { onGoogleReverify(context) },
+                        enabled = !isBusy,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("two_step_google_reverify")
+                    ) {
+                        Icon(Icons.Outlined.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Re-verify with Google")
+                    }
+                }
+                if (!useBackup && challenge.method == "email") {
+                    TextButton(
+                        onClick = {
+                            cooldown = 60
+                            onResendCode()
+                        },
+                        enabled = cooldown == 0 && !isBusy,
+                        modifier = Modifier.height(48.dp).testTag("two_step_resend_button")
+                    ) {
+                        Text(if (cooldown > 0) "Resend code in ${cooldown}s" else "Resend verification code")
+                    }
+                }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(onClick = onCancel) { Text("Cancel") }
-                    TextButton(onClick = { useBackup = !useBackup; input = "" }) {
+                    TextButton(onClick = onCancel, modifier = Modifier.height(48.dp)) { Text("Cancel") }
+                    TextButton(
+                        onClick = { useBackup = !useBackup; input = "" },
+                        modifier = Modifier.height(48.dp)
+                    ) {
                         Text(if (useBackup) "Use primary method" else "Use backup code")
                     }
                 }

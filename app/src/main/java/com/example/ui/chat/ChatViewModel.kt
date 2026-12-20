@@ -104,6 +104,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var onToastCallback: ((String, ToastTone) -> Unit)? = null
     private var typingStopJob: Job? = null
     private var typingListener: ListenerRegistration? = null
+    private var convMetaListener: ListenerRegistration? = null
     private var recordingPollJob: Job? = null
     private var lastIsTypingSent = false
 
@@ -356,6 +357,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
             refreshConversations()
             listenTyping(conv.id, uid)
+            listenConversationMeta(conv.id)
         }
     }
 
@@ -475,9 +477,43 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
     }
 
+    private fun listenConversationMeta(convId: String) {
+        convMetaListener?.remove()
+        convMetaListener = null
+        val fs = FirebaseClient.getFirestore(getApplication()) ?: return
+        if (FirebaseAuth.getInstance().currentUser == null) return
+        convMetaListener = fs.collection(FirestoreCollections.CONVERSATIONS)
+            .document(convId)
+            .addSnapshotListener { snap, _ ->
+                if (snap == null || !snap.exists()) return@addSnapshotListener
+                val remoteTheme = snap.getString("themeId")?.takeIf { ChatThemes.isValidId(it) }
+                val remoteDisappearing = (snap.get("disappearingSeconds") as? Number)?.toInt()
+                    ?.takeIf { it in setOf(0, 86400, 604800, 7776000) }
+                val current = _state.value.activeConversation ?: return@addSnapshotListener
+                if (current.id != convId) return@addSnapshotListener
+                val nextTheme = remoteTheme ?: current.themeId
+                val nextDisappearing = remoteDisappearing ?: current.disappearingSeconds
+                if (nextTheme != current.themeId || nextDisappearing != current.disappearingSeconds) {
+                    _state.update {
+                        it.copy(
+                            activeConversation = current.copy(
+                                themeId = nextTheme,
+                                disappearingSeconds = nextDisappearing
+                            )
+                        )
+                    }
+                    viewModelScope.launch {
+                        chatRepo.syncConversationMetaLocal(convId, remoteTheme, remoteDisappearing)
+                    }
+                }
+            }
+    }
+
     private fun stopListeningTyping() {
         typingListener?.remove()
         typingListener = null
+        convMetaListener?.remove()
+        convMetaListener = null
     }
 
     // -------------------------------------------------------------------------

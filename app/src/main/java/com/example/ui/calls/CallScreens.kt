@@ -12,6 +12,11 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -68,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -159,20 +165,51 @@ fun IncomingCallModal(
         Column(
             modifier = Modifier.align(Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            UserAvatar(displayName = session.peerDisplayName, size = 112.dp)
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = Color(0xFF1E3A8A).copy(alpha = 0.55f)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        if (session.callType == CallType.VIDEO) Icons.Outlined.Videocam else Icons.Filled.Call,
+                        contentDescription = null,
+                        tint = Color(0xFF93C5FD),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (session.callType == CallType.VIDEO) "Incoming Video Call" else "Incoming Audio Call",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color(0xFFBFDBFE)
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            PulsingAvatarRing(
+                displayName = session.peerDisplayName,
+                avatarUrl = session.peerAvatarUrl,
+                size = 112.dp,
+                ringColor = Color(0xFF60A5FA),
+                isPulsing = true
+            )
             Text(
                 text = session.peerDisplayName,
                 style = MaterialTheme.typography.headlineMedium,
                 color = Color.White,
                 fontWeight = FontWeight.Bold
             )
-            Text(
-                text = if (session.callType == CallType.VIDEO) "Incoming Video Call" else "Incoming Audio Call",
-                style = MaterialTheme.typography.titleMedium,
-                color = Color(0xFF93C5FD)
-            )
+            if (session.peerUsername.isNotBlank()) {
+                Text(
+                    text = "@${session.peerUsername}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color(0xFF94A3B8)
+                )
+            }
         }
 
         Row(
@@ -218,11 +255,18 @@ fun AudioCallScreen(
     session: ActiveCallSession,
     onToggleMute: () -> Unit,
     onSelectRoute: (AudioRoute) -> Unit,
+    onSwitchToVideo: () -> Unit = {},
     onEndCall: () -> Unit
 ) {
     KeepScreenAwake()
     BackHandler { onEndCall() }
+    val context = LocalContext.current
     var routeMenuOpen by remember { mutableStateOf(false) }
+    val camPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) onSwitchToVideo()
+    }
 
     Box(
         modifier = Modifier
@@ -239,10 +283,21 @@ fun AudioCallScreen(
         Column(
             modifier = Modifier.align(Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            UserAvatar(displayName = session.peerDisplayName, size = 124.dp)
+            PulsingAvatarRing(
+                displayName = session.peerDisplayName,
+                avatarUrl = session.peerAvatarUrl,
+                size = 124.dp,
+                ringColor = StatusSuccess,
+                isPulsing = session.status == CallStatus.CALLING ||
+                    session.status == CallStatus.RINGING ||
+                    session.status == CallStatus.CONNECTED
+            )
             Text(session.peerDisplayName, style = MaterialTheme.typography.headlineMedium, color = Color.White, fontWeight = FontWeight.Bold)
+            if (session.peerUsername.isNotBlank()) {
+                Text("@${session.peerUsername}", style = MaterialTheme.typography.bodyMedium, color = Color(0xFF94A3B8))
+            }
             Text(
                 text = when (session.status) {
                     CallStatus.CALLING -> "Calling…"
@@ -299,6 +354,18 @@ fun AudioCallScreen(
                 }
             }
             CallRoundButton(
+                icon = Icons.Outlined.Videocam,
+                label = "Video",
+                bg = Color.White.copy(alpha = 0.16f),
+                onClick = {
+                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                        PackageManager.PERMISSION_GRANTED
+                    if (granted) onSwitchToVideo()
+                    else camPermLauncher.launch(Manifest.permission.CAMERA)
+                },
+                tag = "audio_switch_video_button"
+            )
+            CallRoundButton(
                 icon = Icons.Filled.CallEnd,
                 label = "End",
                 bg = StatusError,
@@ -343,13 +410,20 @@ fun VideoCallScreen(
             .clickable { controlsVisible = !controlsVisible }
             .windowInsetsPadding(WindowInsets.safeDrawing)
     ) {
+        // Release CameraX cleanly as soon as the video call ends or leaves composition
+        DisposableEffect(context) {
+            onDispose {
+                runCatching { ProcessCameraProvider.getInstance(context).get().unbindAll() }
+            }
+        }
+
         // Remote full-screen view (peer avatar & status placeholder when remote stream attaches via P2P)
         Column(
             modifier = Modifier.align(Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            UserAvatar(displayName = session.peerDisplayName, size = 104.dp)
+            UserAvatar(displayName = session.peerDisplayName, avatarUrl = session.peerAvatarUrl, size = 104.dp)
             Text(session.peerDisplayName, color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Text(
                 text = when (session.status) {
@@ -509,7 +583,7 @@ fun CallEndedPanel(
     LaunchedEffect(summary.callId) {
         val activity = context as? Activity
         if (activity != null) {
-            adMobService.showAfterCallEnded(activity, summary.callId)
+            adMobService.showAfterCallEnded(activity, summary.callId, durationSec = summary.durationSec)
         }
     }
 
@@ -523,12 +597,19 @@ fun CallEndedPanel(
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            UserAvatar(displayName = summary.peerDisplayName, size = 96.dp)
+            UserAvatar(displayName = summary.peerDisplayName, avatarUrl = summary.peerAvatarUrl, size = 96.dp)
             Text("Call ended", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             Text(summary.peerDisplayName, style = MaterialTheme.typography.titleMedium)
+            if (summary.peerUsername.isNotBlank()) {
+                Text(
+                    text = "@${summary.peerUsername}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
             Text(
                 text = if (summary.durationSec > 0) "Duration ${formatCallDuration(summary.durationSec)}"
                 else summary.endStatus.wire.replaceFirstChar { it.uppercase() },
@@ -599,5 +680,46 @@ private fun CallRoundButton(
             }
         }
         Text(label, style = MaterialTheme.typography.labelSmall, color = Color.White)
+    }
+}
+
+@Composable
+private fun PulsingAvatarRing(
+    displayName: String,
+    avatarUrl: String?,
+    size: androidx.compose.ui.unit.Dp,
+    ringColor: Color,
+    isPulsing: Boolean
+) {
+    val transition = rememberInfiniteTransition(label = "call_pulse")
+    val pulseScale by transition.animateFloat(
+        initialValue = 1f,
+        targetValue = if (isPulsing) 1.24f else 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "pulse_scale"
+    )
+    val pulseAlpha by transition.animateFloat(
+        initialValue = if (isPulsing) 0.45f else 0f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "pulse_alpha"
+    )
+    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(size + 36.dp)) {
+        if (isPulsing) {
+            Box(
+                modifier = Modifier
+                    .size(size)
+                    .scale(pulseScale)
+                    .clip(CircleShape)
+                    .background(ringColor.copy(alpha = pulseAlpha))
+            )
+        }
+        UserAvatar(displayName = displayName, avatarUrl = avatarUrl, size = size)
     }
 }

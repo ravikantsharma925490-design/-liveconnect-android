@@ -27,6 +27,9 @@ import kotlin.math.sin
 class CallTonesPlayer(private val context: Context) {
     private val sampleRate = 22_050
     private var loopJob: Job? = null
+    private var oneShotJob: Job? = null
+    @Volatile
+    private var activeTrack: AudioTrack? = null
     private val scope = CoroutineScope(Dispatchers.Default)
 
     fun startIncomingRingtone(enabled: Boolean = true, vibrate: Boolean = true) {
@@ -59,7 +62,7 @@ class CallTonesPlayer(private val context: Context) {
     fun playConnectedTone(enabled: Boolean = true) {
         stop()
         if (!enabled) return
-        scope.launch {
+        oneShotJob = scope.launch {
             playDualTone(freqA = 523.25, freqB = 659.25, durationMs = 140, gain = 0.18)
             delay(40)
             playDualTone(freqA = 659.25, freqB = 783.99, durationMs = 180, gain = 0.18)
@@ -69,7 +72,7 @@ class CallTonesPlayer(private val context: Context) {
     fun playCallEndedTone(enabled: Boolean = true) {
         stop()
         if (!enabled) return
-        scope.launch {
+        oneShotJob = scope.launch {
             playDualTone(freqA = 480.0, freqB = 480.0, durationMs = 180, gain = 0.16)
             delay(60)
             playDualTone(freqA = 360.0, freqB = 360.0, durationMs = 260, gain = 0.14)
@@ -78,7 +81,8 @@ class CallTonesPlayer(private val context: Context) {
 
     fun playMessageAlert(enabled: Boolean = true) {
         if (!enabled) return
-        scope.launch {
+        oneShotJob?.cancel()
+        oneShotJob = scope.launch {
             playDualTone(freqA = 880.0, freqB = 1174.66, durationMs = 110, gain = 0.12)
         }
     }
@@ -86,10 +90,19 @@ class CallTonesPlayer(private val context: Context) {
     fun stop() {
         loopJob?.cancel()
         loopJob = null
+        oneShotJob?.cancel()
+        oneShotJob = null
+        val track = activeTrack
+        activeTrack = null
+        if (track != null) {
+            runCatching { track.stop() }
+            runCatching { track.release() }
+        }
     }
 
-    private fun playDualTone(freqA: Double, freqB: Double, durationMs: Int, gain: Double) {
-        runCatching {
+    private suspend fun playDualTone(freqA: Double, freqB: Double, durationMs: Int, gain: Double) {
+        var track: AudioTrack? = null
+        try {
             val totalSamples = (sampleRate * durationMs) / 1000
             val pcm = ShortArray(totalSamples)
             for (i in 0 until totalSamples) {
@@ -100,9 +113,10 @@ class CallTonesPlayer(private val context: Context) {
                 }
                 val t = i.toDouble() / sampleRate.toDouble()
                 val s = (sin(2.0 * PI * freqA * t) + sin(2.0 * PI * freqB * t)) * 0.5
-                pcm[i] = (s * gain * env * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                pcm[i] = (s * gain * env * Short.MAX_VALUE).toInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             }
-            val track = AudioTrack.Builder()
+            track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
@@ -119,11 +133,20 @@ class CallTonesPlayer(private val context: Context) {
                 .setBufferSizeInBytes(pcm.size * 2)
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
+            activeTrack = track
             track.write(pcm, 0, pcm.size)
             track.play()
-            Thread.sleep(durationMs.toLong() + 40L)
-            track.stop()
-            track.release()
+            delay(durationMs.toLong() + 40L)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // AudioTrack unavailable on muted/headless device
+        } finally {
+            if (activeTrack === track) activeTrack = null
+            if (track != null) {
+                runCatching { track.stop() }
+                runCatching { track.release() }
+            }
         }
     }
 
