@@ -4,6 +4,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,10 +33,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ExitToApp
 import androidx.compose.material.icons.outlined.AdminPanelSettings
+import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteForever
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.GroupAdd
 import androidx.compose.material.icons.outlined.Link
@@ -112,17 +119,31 @@ fun FamilyInfoDrawerModal(
     onLeaveFamily: () -> Unit,
     onDeleteFamily: () -> Unit,
     onReportFamily: () -> Unit,
+    onRenameFamily: (String) -> Unit = {},
+    onChangePhoto: (Uri) -> Unit = {},
+    onClearChat: () -> Unit = {},
     onToast: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     var showInvitePicker by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showClearChatConfirm by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameDraft by remember(family.name) { mutableStateOf(family.name) }
     var showMutePicker by remember { mutableStateOf(false) }
     var relationTarget by remember { mutableStateOf<FamilyMember?>(null) }
     var transferTarget by remember { mutableStateOf<FamilyMember?>(null) }
     var selectedInviteIds by remember { mutableStateOf(setOf<String>()) }
     var inviteSearch by remember { mutableStateOf("") }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            onChangePhoto(uri)
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -163,18 +184,79 @@ fun FamilyInfoDrawerModal(
                             val bmp = rememberDecodedBitmap(family.photoUrl)
                             Box(
                                 modifier = Modifier
-                                    .size(76.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                    .size(80.dp)
+                                    .testTag("family_info_photo_picker")
+                                    .then(
+                                        if (family.isAdminOrOwner) {
+                                            Modifier.clickable {
+                                                photoPicker.launch(
+                                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                                )
+                                            }
+                                        } else Modifier
+                                    ),
                                 contentAlignment = Alignment.Center
                             ) {
-                                if (bmp != null) {
-                                    Image(bitmap = bmp.asImageBitmap(), contentDescription = family.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                                } else {
-                                    Text(family.name.trim().take(1).uppercase().ifEmpty { "F" }, fontSize = 30.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                Box(
+                                    modifier = Modifier
+                                        .size(76.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primaryContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (bmp != null) {
+                                        Image(bitmap = bmp.asImageBitmap(), contentDescription = family.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                    } else {
+                                        Text(family.name.trim().take(1).uppercase().ifEmpty { "F" }, fontSize = 30.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                                if (family.isAdminOrOwner) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .size(26.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primary)
+                                            .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.CameraAlt,
+                                            contentDescription = "Change family photo",
+                                            tint = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
                                 }
                             }
-                            Text(family.name, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Text(
+                                    family.name,
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (family.isAdminOrOwner) {
+                                    IconButton(
+                                        onClick = {
+                                            renameDraft = family.name
+                                            showRenameDialog = true
+                                        },
+                                        modifier = Modifier.testTag("family_rename_button")
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.Edit,
+                                            contentDescription = "Edit family name",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Text(
                                 "${family.memberCount} / ${family.maxMembers} members · Your role: ${family.myRole.replaceFirstChar { it.uppercase() }}",
                                 style = MaterialTheme.typography.bodySmall,
@@ -272,7 +354,7 @@ fun FamilyInfoDrawerModal(
                                             }.padding(vertical = 4.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            UserAvatar(displayName = cand.displayName, size = 34.dp)
+                                            UserAvatar(displayName = cand.displayName, avatarUrl = cand.avatarUrl, size = 34.dp)
                                             Spacer(Modifier.width(8.dp))
                                             Text("${cand.displayName} (@${cand.username})", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
                                             Checkbox(checked = checked, onCheckedChange = { want ->
@@ -370,7 +452,7 @@ fun FamilyInfoDrawerModal(
                                 modifier = Modifier.fillMaxWidth().border(1.dp, StatusWarning.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
                             ) {
                                 Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    UserAvatar(displayName = req.displayName, size = 38.dp)
+                                    UserAvatar(displayName = req.displayName, avatarUrl = req.avatarUrl, size = 38.dp)
                                     Spacer(Modifier.width(10.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(req.displayName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
@@ -436,7 +518,7 @@ fun FamilyInfoDrawerModal(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    UserAvatar(displayName = rem.displayName, size = 36.dp)
+                                    UserAvatar(displayName = rem.displayName, avatarUrl = rem.avatarUrl, size = 36.dp)
                                     Spacer(Modifier.width(10.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(rem.displayName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
@@ -454,6 +536,16 @@ fun FamilyInfoDrawerModal(
                     item(key = "danger_zone") {
                         Spacer(Modifier.height(6.dp))
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { showClearChatConfirm = true },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("family_clear_chat_button")
+                            ) {
+                                Icon(Icons.Outlined.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Clear Chat (my side)")
+                            }
                             OutlinedButton(
                                 onClick = onReportFamily,
                                 shape = RoundedCornerShape(12.dp),
@@ -569,6 +661,57 @@ fun FamilyInfoDrawerModal(
         )
     }
 
+    // Clear Chat (my side) confirmation
+    if (showClearChatConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearChatConfirm = false },
+            title = { Text("Clear Chat History?") },
+            text = { Text("This clears all current messages from your view only. Other family members will still see them.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearChatConfirm = false
+                        onClearChat()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusWarning),
+                    modifier = Modifier.testTag("confirm_clear_family_chat_button")
+                ) { Text("Clear Chat") }
+            },
+            dismissButton = { TextButton(onClick = { showClearChatConfirm = false }) { Text("Cancel") } }
+        )
+    }
+
+    // Rename Family dialog
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            title = { Text("Edit Family Name") },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { if (it.length <= 80) renameDraft = it },
+                    label = { Text("Family name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("family_rename_input")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = renameDraft.trim()
+                        if (trimmed.length >= 2) {
+                            onRenameFamily(trimmed)
+                            showRenameDialog = false
+                        }
+                    },
+                    enabled = renameDraft.trim().length >= 2,
+                    modifier = Modifier.testTag("family_rename_confirm")
+                ) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { showRenameDialog = false }) { Text("Cancel") } }
+        )
+    }
+
     // Mute Alerts picker
     if (showMutePicker) {
         AlertDialog(
@@ -617,7 +760,7 @@ private fun MemberRowItem(
     ) {
         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                UserAvatar(displayName = member.displayName, isOnline = member.isOnline, size = 40.dp)
+                UserAvatar(displayName = member.displayName, avatarUrl = member.avatarUrl, isOnline = member.isOnline, size = 40.dp)
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {

@@ -165,6 +165,22 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun refreshPresenceViews() {
+        val uid = activeUserId ?: return
+        viewModelScope.launch {
+            val activeId = _state.value.activeUserProfile?.id
+            if (activeId != null) {
+                repo.getPublicProfileCard(uid, activeId)?.let { card ->
+                    _state.update { it.copy(activeUserProfile = card) }
+                }
+            }
+            if (_state.value.searchResults.isNotEmpty() || _state.value.searchQuery.isNotBlank()) {
+                val results = repo.searchUsers(uid, _state.value.searchQuery)
+                _state.update { it.copy(searchResults = results) }
+            }
+        }
+    }
+
     private suspend fun runSearch(query: String) {
         val uid = activeUserId ?: return
         _state.update { it.copy(isSearching = true) }

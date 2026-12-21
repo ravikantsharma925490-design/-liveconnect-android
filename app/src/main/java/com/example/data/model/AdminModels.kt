@@ -10,6 +10,7 @@ object AdminConstants {
     const val PIN_LOCK_DURATION_MINUTES = 15L
     const val ADMIN_IDLE_TIMEOUT_MINUTES = 15L
     const val PERMANENT_BAN_DELETE_DAYS = 30L
+    const val OFFICIAL_CHAT_ID = "liveconnect_official"
 
     val RULE_LABELS: Map<String, String> = linkedMapOf(
         "harassment_bullying" to "Harassment or Bullying",
@@ -255,7 +256,9 @@ data class OfficialMessageItem(
     val senderRole: String,
     val isDeleted: Boolean = false,
     val createdAt: String,
-    val updatedAt: String
+    val updatedAt: String,
+    val senderEmail: String = "",
+    val deliveredCount: Int = 0
 )
 
 @Immutable
@@ -263,7 +266,25 @@ data class AnnouncementItem(
     val id: String,
     val title: String,
     val message: String,
-    val createdAt: String
+    val createdAt: String,
+    val createdBy: String = "",
+    val createdByEmail: String = ""
+)
+
+@Immutable
+data class OfficialSocialHandle(
+    val platform: String,
+    val label: String,
+    val handle: String,
+    val url: String
+)
+
+fun defaultOfficialSocialHandles(): List<OfficialSocialHandle> = listOf(
+    OfficialSocialHandle("instagram", "Instagram", "@liveconnectapp", "https://instagram.com/liveconnectapp"),
+    OfficialSocialHandle("youtube", "YouTube", "@LiveConnectOfficial", "https://youtube.com/@LiveConnectOfficial"),
+    OfficialSocialHandle("twitter", "X (Twitter)", "@liveconnect", "https://x.com/liveconnect"),
+    OfficialSocialHandle("telegram", "Telegram", "t.me/liveconnect", "https://t.me/liveconnect"),
+    OfficialSocialHandle("website", "Website", "liveconnect.app", "https://liveconnect.app")
 )
 
 @Immutable

@@ -7,6 +7,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.auth.GoogleSignInHelper
 import com.example.chat.MediaUploadService
+import com.example.config.FirebaseClient
+import com.example.config.FirestoreCollections
 import com.example.config.PlatformDetails
 import com.example.config.PlatformInfo
 import com.example.data.CheckState
@@ -24,14 +26,20 @@ import com.example.data.model.SavedLoginHint
 import com.example.data.model.SecurityAlertItem
 import com.example.data.model.SignupFormPayload
 import com.example.data.model.SocialHandleItem
+import com.example.data.model.StepUpEmailDispatch
 import com.example.data.model.TwoStepState
 import com.example.data.model.UserAccount
 import com.example.data.model.UserProfile
 import com.example.data.model.WarningItem
 import com.example.data.model.defaultSocialHandles
 import com.example.security.CryptoUtils
+import com.example.security.PasskeyAuthHelper
+import com.example.social.PresenceFormatter
 import com.example.ui.components.ToastMessage
 import com.example.ui.components.ToastTone
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,7 +47,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.time.Instant
 
 data class FoundationUiState(
     val showSplash: Boolean = true,
@@ -76,7 +86,9 @@ data class FoundationUiState(
     val pendingTotpSecret: String? = null,
     val showLanguagePicker: Boolean = false,
     val showSettings: Boolean = false,
-    val showEditProfile: Boolean = false
+    val settingsInitialPage: String? = null,
+    val showEditProfile: Boolean = false,
+    val presenceEpoch: Long = 0L
 )
 
 class FoundationViewModel(
@@ -100,6 +112,10 @@ class FoundationViewModel(
     val uiState: StateFlow<FoundationUiState> = _uiState.asStateFlow()
 
     private var toastJob: Job? = null
+    private var presenceListener: ListenerRegistration? = null
+    private var presenceHeartbeatJob: Job? = null
+    private var presenceTickJob: Job? = null
+    private var isAppForeground: Boolean = true
 
     init {
         viewModelScope.launch {
@@ -124,6 +140,7 @@ class FoundationViewModel(
             }
             if (restoredUser != null) {
                 refreshUserData(restoredUser.id, token)
+                startPresenceEngine(restoredUser.id)
             }
         }
 
@@ -137,6 +154,7 @@ class FoundationViewModel(
     }
 
     private suspend fun refreshUserData(userId: String, token: String?) {
+        securityRepo.restoreSecurityFromFirestore(userId)
         val profile = accountRepo.getProfileById(userId)
         val user = accountRepo.getUserById(userId)
         val handles = accountRepo.getSocialHandles(userId)
@@ -180,8 +198,10 @@ class FoundationViewModel(
     fun closeLanguagePicker() { _uiState.update { it.copy(showLanguagePicker = false) } }
     fun openStatusSheet() { _uiState.update { it.copy(showStatusSheet = true) } }
     fun closeStatusSheet() { _uiState.update { it.copy(showStatusSheet = false) } }
-    fun openSettings() { _uiState.update { it.copy(showSettings = true) } }
-    fun closeSettings() { _uiState.update { it.copy(showSettings = false) } }
+    fun openSettings(initialPage: String? = null) {
+        _uiState.update { it.copy(showSettings = true, settingsInitialPage = initialPage) }
+    }
+    fun closeSettings() { _uiState.update { it.copy(showSettings = false, settingsInitialPage = null) } }
     fun openEditProfile() { _uiState.update { it.copy(showEditProfile = true) } }
     fun closeEditProfile() { _uiState.update { it.copy(showEditProfile = false) } }
     fun clearAuthError() { _uiState.update { it.copy(authError = null) } }
@@ -353,6 +373,7 @@ class FoundationViewModel(
                     )
                     accRes.fold(
                         onSuccess = { (user, token) ->
+                            securityRepo.restoreSecurityFromFirestore(user.id)
                             val ts = securityRepo.getTwoStepState(user.id)
                             if (ts.enabled) {
                                 val challengeId = if (ts.method == "email") {
@@ -475,19 +496,44 @@ class FoundationViewModel(
         }
     }
 
-    fun signInWithPasskeyHint() {
+    fun signInWithPasskey(activityContext: Context) {
         val hint = _uiState.value.savedLoginHint
-        if (hint == null) {
-            showToast("Add a passkey in Settings > Account > Passkey first.", ToastTone.Info)
-            return
-        }
         viewModelScope.launch {
-            val user = _uiState.value.currentUser
-            if (user != null) {
-                showToast("Passkey ready on this device.", ToastTone.Success)
-            } else {
-                showToast("Use your Google or email login on this device, then verify with your passkey.", ToastTone.Info)
+            if (hint == null) {
+                showToast("Enable 'Save login info' and register a Passkey in Settings > Account > Passkey first.", ToastTone.Info)
+                return@launch
             }
+            val res = accountRepo.loginWithPasskeyHintLookup(hint.email)
+            val user = res.getOrNull()
+            if (user == null) {
+                showToast("No saved account found for passkey login on this device.", ToastTone.Info)
+                return@launch
+            }
+            val passkeys = securityRepo.listPasskeys(user.id)
+            if (passkeys.isEmpty()) {
+                showToast("No Passkey registered for ${hint.email}. Add one in Settings > Account.", ToastTone.Info)
+                return@launch
+            }
+            _uiState.update { it.copy(isAuthBusy = true, authError = null) }
+            val (challengeId, challenge) = securityRepo.createPasskeyChallenge(user.id, "login")
+            val authRes = PasskeyAuthHelper.authenticateAndSignChallenge(
+                context = activityContext,
+                title = "Sign in with Passkey",
+                subtitle = "Verify your identity for ${hint.email}",
+                challenge = challenge
+            )
+            authRes.fold(
+                onSuccess = {
+                    securityRepo.markPasskeyUsed(user.id, passkeys.first().id, challengeId)
+                    val token = accountRepo.createSession(user.id)
+                    activateSession(user, token, isNewDevice = false)
+                    _uiState.update { it.copy(isAuthBusy = false) }
+                    showToast("Signed in with Passkey", ToastTone.Success)
+                },
+                onFailure = { e ->
+                    _uiState.update { it.copy(isAuthBusy = false, authError = e.message) }
+                }
+            )
         }
     }
 
@@ -505,6 +551,7 @@ class FoundationViewModel(
         accountRepo.updatePresence(user.id, true)
         _uiState.update { it.copy(currentUser = user, currentToken = token, authError = null) }
         refreshUserData(user.id, token)
+        startPresenceEngine(user.id)
         val existingHint = _uiState.value.savedLoginHint
         val prof = _uiState.value.currentProfile
         if (existingHint != null && existingHint.email.equals(user.email, ignoreCase = true) && prof != null) {
@@ -626,6 +673,7 @@ class FoundationViewModel(
             val res = accountRepo.setOrChangePassword(user.id, currentPassword, newPassword, _uiState.value.currentToken)
             res.fold(
                 onSuccess = { wasSet ->
+                    securityRepo.syncCredentialsToFirestore(user.id)
                     securityRepo.recordAlert(
                         userId = user.id,
                         type = if (wasSet) "password_set" else "password_changed",
@@ -644,12 +692,26 @@ class FoundationViewModel(
         }
     }
 
-    fun addPasskey(name: String) {
+    fun addPasskey(activityContext: Context, name: String) {
         val user = _uiState.value.currentUser ?: return
         viewModelScope.launch {
-            securityRepo.addPasskey(user.id, name)
-            refreshUserData(user.id, _uiState.value.currentToken)
-            showToast("Passkey added", ToastTone.Success)
+            val (challengeId, challenge) = securityRepo.createPasskeyChallenge(user.id, "register")
+            val res = PasskeyAuthHelper.authenticateAndSignChallenge(
+                context = activityContext,
+                title = "Register Passkey",
+                subtitle = "Confirm device biometrics or screen lock",
+                challenge = challenge
+            )
+            res.fold(
+                onSuccess = { assertion ->
+                    securityRepo.addPasskey(user.id, name, challengeId, assertion)
+                    refreshUserData(user.id, _uiState.value.currentToken)
+                    showToast("Passkey registered", ToastTone.Success)
+                },
+                onFailure = { e ->
+                    showToast(e.message ?: "Passkey setup cancelled", ToastTone.Warning)
+                }
+            )
         }
     }
 
@@ -688,6 +750,50 @@ class FoundationViewModel(
             refreshUserData(user.id, _uiState.value.currentToken)
             showToast("Device logged out", ToastTone.Info)
         }
+    }
+
+    fun logoutAllOtherDevices() {
+        val user = _uiState.value.currentUser ?: return
+        val keep = _uiState.value.currentToken
+        viewModelScope.launch {
+            accountRepo.revokeOtherSessions(user.id, keep)
+            securityRepo.recordAlert(
+                userId = user.id,
+                type = "devices_revoked_all",
+                title = "Logged out other devices",
+                detail = "All other active sessions were signed out."
+            )
+            refreshUserData(user.id, keep)
+            showToast("Logged out of all other devices", ToastTone.Success)
+        }
+    }
+
+    // --- Step-Up Re-Authentication Verification Helpers ---
+
+    suspend fun verifyCurrentPasswordForStepUp(password: String): Boolean {
+        val uid = _uiState.value.currentUser?.id ?: return false
+        return accountRepo.verifyCurrentPassword(uid, password)
+    }
+
+    suspend fun reverifyGoogleForStepUp(activityContext: Context): Result<String> {
+        val email = _uiState.value.currentUser?.email.orEmpty()
+        return GoogleSignInHelper.reverifyGoogleIdentity(activityContext, email)
+    }
+
+    suspend fun sendStepUpEmailChallenge(purpose: String = "security_action"): Result<StepUpEmailDispatch> {
+        val user = _uiState.value.currentUser
+            ?: return Result.failure(IllegalStateException("Not signed in."))
+        return accountRepo.dispatchStepUpEmailChallenge(user.id, user.email, purpose)
+    }
+
+    suspend fun verifyStepUpEmailCode(challengeId: String, code: String): Boolean {
+        val uid = _uiState.value.currentUser?.id ?: return false
+        return accountRepo.verifyStepUpEmailCode(uid, challengeId, code)
+    }
+
+    suspend fun verifyStepUpEmailLink(challengeId: String): Boolean {
+        val uid = _uiState.value.currentUser?.id ?: return false
+        return accountRepo.verifyStepUpEmailLink(uid, challengeId)
     }
 
     fun beginTotpSetup() {
@@ -779,6 +885,7 @@ class FoundationViewModel(
     fun signOut() {
         val uid = _uiState.value.currentUser?.id
         val tok = _uiState.value.currentToken
+        stopPresenceEngine()
         viewModelScope.launch {
             if (uid != null) accountRepo.updatePresence(uid, false)
             if (uid != null && !tok.isNullOrBlank()) accountRepo.revokeSession(uid, tok)
@@ -791,6 +898,7 @@ class FoundationViewModel(
                     currentProfile = null,
                     currentToken = null,
                     showSettings = false,
+                    settingsInitialPage = null,
                     showEditProfile = false,
                     pendingTwoStep = null,
                     pendingVerification = null,
@@ -799,6 +907,100 @@ class FoundationViewModel(
             }
             showToast("Signed out", ToastTone.Info)
         }
+    }
+
+    fun onAppForegroundChanged(inForeground: Boolean) {
+        isAppForeground = inForeground
+        val uid = _uiState.value.currentUser?.id ?: return
+        if (inForeground) {
+            startPresenceEngine(uid)
+        } else {
+            stopPresenceEngine()
+            viewModelScope.launch { accountRepo.updatePresence(uid, false) }
+        }
+    }
+
+    private fun startPresenceEngine(userId: String) {
+        if (!isAppForeground) return
+        // Real-time public_profiles listener (never writes inside onSnapshot)
+        presenceListener?.remove()
+        val fs = FirebaseClient.getFirestore(getApplication())
+        if (fs != null && FirebaseAuth.getInstance().currentUser != null) {
+            presenceListener = fs.collection(FirestoreCollections.PUBLIC_PROFILES)
+                .whereEqualTo("isPublic", true)
+                .limit(120)
+                .addSnapshotListener { snap, _ ->
+                    if (snap == null) return@addSnapshotListener
+                    val nowIso = Instant.now().toString()
+                    viewModelScope.launch {
+                        for (doc in snap.documents) {
+                            val id = doc.getString("id") ?: doc.id
+                            val username = doc.getString("username")?.lowercase()?.trim() ?: continue
+                            if (username.length < 3) continue
+                            val lastSeenIso = doc.getTimestamp(
+                                "lastSeen",
+                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                            )?.toDate()?.toInstant()?.toString() ?: nowIso
+                            val updatedIso = doc.getTimestamp(
+                                "updatedAt",
+                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                            )?.toDate()?.toInstant()?.toString() ?: nowIso
+                            val createdIso = doc.getTimestamp(
+                                "createdAt",
+                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                            )?.toDate()?.toInstant()?.toString() ?: nowIso
+                            accountRepo.upsertPublicProfilePresence(
+                                id = id,
+                                username = username,
+                                displayName = doc.getString("displayName").orEmpty().ifBlank { username },
+                                avatarUrl = doc.getString("avatarUrl"),
+                                bio = doc.getString("bio").orEmpty(),
+                                gender = doc.getString("gender"),
+                                country = doc.getString("country"),
+                                isOnline = doc.getBoolean("isOnline") == true,
+                                isVerified = doc.getBoolean("isVerified") == true,
+                                isPrivate = doc.getBoolean("isPrivate") == true,
+                                lastSeenIso = lastSeenIso,
+                                createdAtIso = createdIso,
+                                updatedAtIso = updatedIso
+                            )
+                        }
+                        _uiState.update { it.copy(presenceEpoch = it.presenceEpoch + 1L) }
+                    }
+                }
+        }
+
+        // Periodic heartbeat while active/foregrounded
+        presenceHeartbeatJob?.cancel()
+        presenceHeartbeatJob = viewModelScope.launch {
+            while (isActive && isAppForeground) {
+                accountRepo.updatePresence(userId, true)
+                delay(PresenceFormatter.HEARTBEAT_INTERVAL_MS)
+            }
+        }
+
+        // 10s stale-heartbeat re-evaluation tick
+        presenceTickJob?.cancel()
+        presenceTickJob = viewModelScope.launch {
+            while (isActive && isAppForeground) {
+                delay(PresenceFormatter.EVALUATION_TICK_MS)
+                _uiState.update { it.copy(presenceEpoch = it.presenceEpoch + 1L) }
+            }
+        }
+    }
+
+    private fun stopPresenceEngine() {
+        presenceListener?.remove()
+        presenceListener = null
+        presenceHeartbeatJob?.cancel()
+        presenceHeartbeatJob = null
+        presenceTickJob?.cancel()
+        presenceTickJob = null
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        stopPresenceEngine()
     }
 
     fun refreshFoundationChecks(showToast: Boolean = true) {

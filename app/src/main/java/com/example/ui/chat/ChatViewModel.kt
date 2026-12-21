@@ -316,6 +316,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openConversationById(conversationId: String?, fallbackPeerId: String? = null) {
+        val uid = activeUserId ?: return
+        viewModelScope.launch {
+            val list = chatRepo.listConversations(uid)
+            val match = conversationId?.let { id -> list.firstOrNull { it.id == id } }
+                ?: fallbackPeerId?.let { peer -> list.firstOrNull { it.otherUserId == peer } }
+            if (match != null) {
+                openConversation(match)
+            } else if (!fallbackPeerId.isNullOrBlank()) {
+                openDirectChat(fallbackPeerId)
+            }
+        }
+    }
+
     fun createGroup(name: String, memberIds: List<String>) {
         val uid = activeUserId ?: return
         viewModelScope.launch {

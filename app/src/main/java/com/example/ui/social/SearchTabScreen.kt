@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.model.SocialUserCard
+import com.example.social.PresenceFormatter
 import com.example.ui.components.EmptyState
 import com.example.ui.components.LoadingSkeletonList
 import com.example.ui.theme.StatusSuccess
@@ -165,7 +166,13 @@ private fun SearchResultCard(
             modifier = Modifier.fillMaxWidth().padding(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            UserAvatar(displayName = card.displayName, isOnline = card.isOnline, size = 48.dp)
+            val effectivelyOnline = PresenceFormatter.isEffectivelyOnline(card.isOnline, card.lastSeen)
+            UserAvatar(
+                displayName = card.displayName,
+                avatarUrl = card.avatarUrl,
+                isOnline = effectivelyOnline,
+                size = 48.dp
+            )
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -190,13 +197,14 @@ private fun SearchResultCard(
                 )
                 Text(
                     text = when {
-                        card.isOnline -> "Online"
+                        effectivelyOnline -> "Online"
                         card.isPrivate -> "Private account"
+                        card.lastSeen.isNotBlank() -> PresenceFormatter.formatLastSeen(card.isOnline, card.lastSeen)
                         !card.country.isNullOrBlank() -> card.country
                         else -> "Offline"
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (card.isOnline) StatusSuccess else MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (effectivelyOnline) StatusSuccess else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             Spacer(Modifier.width(8.dp))

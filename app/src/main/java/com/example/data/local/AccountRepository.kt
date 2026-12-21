@@ -13,6 +13,7 @@ import com.example.data.model.PendingVerificationMode
 import com.example.data.model.SavedLoginHint
 import com.example.data.model.SignupFormPayload
 import com.example.data.model.SocialHandleItem
+import com.example.data.model.StepUpEmailDispatch
 import com.example.data.model.UserAccount
 import com.example.data.model.UserProfile
 import com.example.data.model.WarningItem
@@ -475,6 +476,21 @@ class AccountRepository(private val context: Context) {
         Result.success(account to token)
     }
 
+    suspend fun loginWithPasskeyHintLookup(email: String): Result<UserAccount> = withContext(Dispatchers.IO) {
+        val clean = email.trim().lowercase()
+        if (clean.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("No saved account email."))
+        }
+        val userId = dbHelper.readableDatabase.rawQuery(
+            "SELECT id FROM users WHERE LOWER(email) = ? AND status != 'deactivated' LIMIT 1",
+            arrayOf(clean)
+        ).use { if (it.moveToFirst()) it.getString(0) else null }
+            ?: return@withContext Result.failure(IllegalArgumentException("Account not found on this device."))
+        val account = getUserById(userId)
+            ?: return@withContext Result.failure(IllegalStateException("Account record unavailable."))
+        Result.success(account)
+    }
+
     suspend fun upsertGoogleAccount(
         uid: String,
         email: String,
@@ -611,6 +627,151 @@ class AccountRepository(private val context: Context) {
         ok
     }
 
+    suspend fun dispatchStepUpEmailChallenge(
+        userId: String,
+        email: String,
+        purpose: String = "security_action",
+        dailyLimit: Int = 250
+    ): Result<StepUpEmailDispatch> = withContext(Dispatchers.IO) {
+        val cleanEmail = email.trim().lowercase()
+        val db = dbHelper.writableDatabase
+        val todayPrefix = nowIso().take(10)
+        val sentToday = db.rawQuery(
+            "SELECT COUNT(*) FROM user_otps WHERE created_at LIKE ?",
+            arrayOf("$todayPrefix%")
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+        var mode = if (sentToday >= dailyLimit) "link" else "otp"
+        val now = nowIso()
+        val expires = isoPlusMinutes(10)
+        val challengeId = CryptoUtils.generateId("su")
+
+        if (mode == "otp") {
+            runCatching {
+                val body = JSONObject()
+                    .put("userId", userId)
+                    .put("email", cleanEmail)
+                    .put("purpose", purpose)
+                    .toString()
+                    .toRequestBody("application/json".toMediaType())
+                val req = Request.Builder()
+                    .url(ApiConfig.endpoint(context, "/api/auth/2fa/send"))
+                    .post(body)
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val j = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
+                        if (j?.optString("mode") == "link" || j?.optBoolean("limitReached") == true) {
+                            mode = "link"
+                        }
+                    }
+                }
+            }
+        }
+
+        if (mode == "otp") {
+            val otpCode = (100000..999999).random().toString()
+            val values = ContentValues().apply {
+                put("id", challengeId)
+                put("email", cleanEmail)
+                put("otp_code", CryptoUtils.sha256Hex(otpCode))
+                put("type", "stepup:$userId:$purpose")
+                put("verified", 0)
+                put("expires_at", expires)
+                put("created_at", now)
+            }
+            db.insert("user_otps", null, values)
+        } else {
+            val secretToken = CryptoUtils.generateToken()
+            val values = ContentValues().apply {
+                put("id", challengeId)
+                put("user_id", userId)
+                put("purpose", purpose)
+                put("email", cleanEmail)
+                put("secret_hash", CryptoUtils.sha256Hex(secretToken))
+                put("verified", 0)
+                put("expires_at", expires)
+                put("created_at", now)
+            }
+            db.insert("step_up_link_challenges", null, values)
+            runCatching {
+                val body = JSONObject()
+                    .put("challengeId", challengeId)
+                    .put("userId", userId)
+                    .put("email", cleanEmail)
+                    .put("purpose", purpose)
+                    .toString()
+                    .toRequestBody("application/json".toMediaType())
+                val req = Request.Builder()
+                    .url(ApiConfig.endpoint(context, "/api/auth/step-up/link"))
+                    .post(body)
+                    .build()
+                httpClient.newCall(req).execute().close()
+            }
+        }
+
+        Result.success(
+            StepUpEmailDispatch(
+                challengeId = challengeId,
+                mode = mode,
+                email = cleanEmail,
+                dailyCountUsed = sentToday + 1,
+                dailyLimit = dailyLimit
+            )
+        )
+    }
+
+    suspend fun verifyStepUpEmailCode(userId: String, challengeId: String, enteredCode: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val clean = enteredCode.filter(Char::isDigit)
+            if (clean.length != 6) return@withContext false
+            val db = dbHelper.writableDatabase
+            val row = db.rawQuery(
+                "SELECT otp_code, expires_at, attempts, type FROM user_otps WHERE id = ? AND verified = 0 LIMIT 1",
+                arrayOf(challengeId)
+            ).use { c ->
+                if (!c.moveToFirst()) null
+                else listOf(c.getString(0), c.getString(1), c.getInt(2).toString(), c.getString(3))
+            } ?: return@withContext false
+
+            if (!row[3].startsWith("stepup:$userId:")) return@withContext false
+            if ((row[2].toIntOrNull() ?: 0) >= 5) return@withContext false
+            db.execSQL("UPDATE user_otps SET attempts = attempts + 1 WHERE id = ?", arrayOf(challengeId))
+            val expMs = parseIsoMillis(row[1])
+            if (expMs > 0 && System.currentTimeMillis() > expMs) return@withContext false
+
+            val remoteOk = runCatching {
+                val body = JSONObject().put("userId", userId).put("code", clean)
+                    .toString().toRequestBody("application/json".toMediaType())
+                val req = Request.Builder()
+                    .url(ApiConfig.endpoint(context, "/api/auth/2fa/verify"))
+                    .post(body)
+                    .build()
+                httpClient.newCall(req).execute().use { it.isSuccessful }
+            }.getOrDefault(false)
+
+            val ok = remoteOk || CryptoUtils.constantTimeEquals(CryptoUtils.sha256Hex(clean), row[0])
+            if (ok) db.execSQL("UPDATE user_otps SET verified = 1 WHERE id = ?", arrayOf(challengeId))
+            ok
+        }
+
+    suspend fun verifyStepUpEmailLink(userId: String, challengeId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val db = dbHelper.writableDatabase
+            val row = db.rawQuery(
+                "SELECT expires_at FROM step_up_link_challenges WHERE id = ? AND user_id = ? LIMIT 1",
+                arrayOf(challengeId, userId)
+            ).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: return@withContext false
+
+            val expMs = parseIsoMillis(row)
+            if (expMs > 0 && System.currentTimeMillis() > expMs) return@withContext false
+            db.execSQL(
+                "UPDATE step_up_link_challenges SET verified = 1, verified_at = ? WHERE id = ? AND user_id = ?",
+                arrayOf(nowIso(), challengeId, userId)
+            )
+            true
+        }
+
     // --- Authoritative Firestore Profile Restore (for fresh SQLite / cross-device sync) ---
 
     suspend fun restoreAuthoritativeProfileFromFirestore(uid: String) = withContext(Dispatchers.IO) {
@@ -698,14 +859,18 @@ class AccountRepository(private val context: Context) {
         val token = CryptoUtils.generateToken()
         val now = nowIso()
         val expires = isoPlusDays(30)
+        val country = db.rawQuery("SELECT country FROM profiles WHERE id = ? LIMIT 1", arrayOf(userId))
+            .use { if (it.moveToFirst()) it.getString(0) else null }
         val values = ContentValues().apply {
             put("token", token)
             put("user_id", userId)
             put("expires_at", expires)
             put("created_at", now)
             put("token_scope", "full")
+            put("device_id", "${Build.BOARD}_${Build.HARDWARE}".take(48))
             put("device_name", deviceLabel())
-            put("platform", "android")
+            put("platform", "Android ${Build.VERSION.RELEASE}")
+            if (!country.isNullOrBlank()) put("city", country)
             put("last_active_at", now)
         }
         db.insert("sessions", null, values)
@@ -722,38 +887,61 @@ class AccountRepository(private val context: Context) {
         ).use { it.moveToFirst() }
         if (revoked) return@withContext null
 
-        val userId = db.rawQuery(
-            "SELECT user_id, expires_at FROM sessions WHERE token = ? LIMIT 1",
+        val sessRow = db.rawQuery(
+            "SELECT user_id, expires_at, created_at FROM sessions WHERE token = ? LIMIT 1",
             arrayOf(token)
         ).use { c ->
             if (!c.moveToFirst()) null
-            else {
-                val exp = parseIsoMillis(c.getString(1))
-                if (exp > 0 && exp <= System.currentTimeMillis()) null else c.getString(0)
-            }
+            else Triple(c.getString(0), c.getString(1), c.getString(2))
         } ?: return@withContext null
 
-        getUserById(userId)
+        val exp = parseIsoMillis(sessRow.second)
+        if (exp > 0 && exp <= System.currentTimeMillis()) return@withContext null
+
+        val forceLogoutAfter = db.rawQuery(
+            "SELECT force_logout_after FROM users WHERE id = ? LIMIT 1",
+            arrayOf(sessRow.first)
+        ).use { if (it.moveToFirst()) it.getString(0) else null }
+        val forceMs = parseIsoMillis(forceLogoutAfter)
+        val createdMs = parseIsoMillis(sessRow.third)
+        if (forceMs > 0 && createdMs > 0 && createdMs < forceMs) {
+            return@withContext null
+        }
+
+        getUserById(sessRow.first)
     }
 
     suspend fun listDevices(userId: String, currentToken: String?): List<DeviceSessionItem> =
         withContext(Dispatchers.IO) {
             val db = dbHelper.readableDatabase
+            val forceLogoutAfter = db.rawQuery(
+                "SELECT force_logout_after FROM users WHERE id = ? LIMIT 1",
+                arrayOf(userId)
+            ).use { if (it.moveToFirst()) it.getString(0) else null }
+            val forceMs = parseIsoMillis(forceLogoutAfter)
+
             val out = mutableListOf<DeviceSessionItem>()
             db.rawQuery(
-                "SELECT token, device_name, platform, last_active_at, created_at FROM sessions WHERE user_id = ? ORDER BY created_at DESC",
+                "SELECT token, device_name, platform, last_active_at, created_at, city, ip FROM sessions WHERE user_id = ? ORDER BY last_active_at DESC, created_at DESC",
                 arrayOf(userId)
             ).use { c ->
                 while (c.moveToNext()) {
                     val tok = c.getString(0)
+                    val created = c.getString(4) ?: ""
+                    val createdMs = parseIsoMillis(created)
+                    if (tok != currentToken && forceMs > 0 && createdMs > 0 && createdMs < forceMs) continue
+                    val city = c.getString(5).orEmpty().trim()
+                    val ip = c.getString(6).orEmpty().trim()
+                    val loc = listOf(city, ip).filter { it.isNotBlank() }.joinToString(" · ")
                     out.add(
                         DeviceSessionItem(
                             token = tok,
                             deviceName = c.getString(1) ?: "Android device",
-                            platform = c.getString(2) ?: "android",
-                            lastActiveAt = c.getString(3) ?: c.getString(4) ?: "",
-                            createdAt = c.getString(4) ?: "",
-                            isCurrent = tok == currentToken
+                            platform = c.getString(2) ?: "Android",
+                            lastActiveAt = c.getString(3) ?: created,
+                            createdAt = created,
+                            isCurrent = tok == currentToken,
+                            locationLabel = loc
                         )
                     )
                 }
@@ -794,6 +982,13 @@ class AccountRepository(private val context: Context) {
             "UPDATE users SET force_logout_after = ?, sessions_invalidated_before = ?, updated_at = ? WHERE id = ?",
             arrayOf(now, now, now, userId)
         )
+        runCatching {
+            val req = Request.Builder()
+                .url(ApiConfig.endpoint(context, "/api/auth/sessions/revoke-others"))
+                .post(JSONObject().put("userId", userId).toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            httpClient.newCall(req).execute().close()
+        }
     }
 
     // --- Profile & Onboarding ---
@@ -950,17 +1145,29 @@ class AccountRepository(private val context: Context) {
             arrayOf<Any>(if (isPrivate) 1 else 0, if (findFriends) 1 else 0, if (useMyLocation) 1 else 0, now, userId)
         )
         runCatching {
-            val fs = FirebaseClient.getFirestore(context) ?: return@runCatching
-            fs.collection(FirestoreCollections.PUBLIC_PROFILES).document(userId).set(
-                mapOf(
-                    "isPublic" to true,
-                    "isPrivate" to isPrivate,
-                    "findFriendsEnabled" to findFriends,
-                    "useMyLocation" to useMyLocation,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                ),
-                SetOptions.merge()
-            ).await()
+            if (Firebase.auth.currentUser?.uid == userId) {
+                val fs = FirebaseClient.getFirestore(context)
+                fs?.collection(FirestoreCollections.PUBLIC_PROFILES)?.document(userId)?.update(
+                    mapOf(
+                        "isPrivate" to isPrivate,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )?.await()
+            }
+        }
+        runCatching {
+            val body = JSONObject()
+                .put("userId", userId)
+                .put("isPrivate", isPrivate)
+                .put("findFriendsEnabled", findFriends)
+                .put("useMyLocation", useMyLocation)
+                .toString()
+                .toRequestBody("application/json".toMediaType())
+            val req = Request.Builder()
+                .url(ApiConfig.endpoint(context, "/api/users/privacy"))
+                .patch(body)
+                .build()
+            httpClient.newCall(req).execute().close()
         }
     }
 
@@ -1010,6 +1217,12 @@ class AccountRepository(private val context: Context) {
             "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
             arrayOf(CryptoUtils.hashPassword(newPassword), now, userId)
         )
+        db.execSQL(
+            """INSERT INTO user_security (user_id, two_step_enabled, updated_at, password_updated_at)
+               VALUES (?, 0, ?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET password_updated_at = excluded.password_updated_at, updated_at = excluded.updated_at""",
+            arrayOf(userId, now, now)
+        )
         if (!wasSet) {
             revokeOtherSessions(userId, keepSessionToken)
         }
@@ -1030,6 +1243,69 @@ class AccountRepository(private val context: Context) {
             dbHelper.writableDatabase.execSQL(
                 "UPDATE profiles SET is_online = ?, last_seen = ? WHERE id = ?",
                 arrayOf<Any>(if (isOnline) 1 else 0, now, userId)
+            )
+        }
+        val fs = FirebaseClient.getFirestore(context)
+        val fbUid = Firebase.auth.currentUser?.uid
+        if (fs != null && fbUid == userId) {
+            runCatching {
+                fs.collection(FirestoreCollections.PUBLIC_PROFILES)
+                    .document(userId)
+                    .update(
+                        mapOf(
+                            "isOnline" to isOnline,
+                            "lastSeen" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    .await()
+            }
+        }
+        val apiClient = com.example.data.remote.CallsAndNotificationsApiClient(context) { null }
+        if (isOnline) apiClient.sendPresenceHeartbeat() else apiClient.sendPresenceOffline()
+    }
+
+    suspend fun upsertPublicProfilePresence(
+        id: String,
+        username: String,
+        displayName: String,
+        avatarUrl: String?,
+        bio: String,
+        gender: String?,
+        country: String?,
+        isOnline: Boolean,
+        isVerified: Boolean,
+        isPrivate: Boolean,
+        lastSeenIso: String,
+        createdAtIso: String,
+        updatedAtIso: String
+    ) = withContext(Dispatchers.IO) {
+        val db = dbHelper.writableDatabase
+        val existing = db.rawQuery("SELECT id FROM profiles WHERE id = ?", arrayOf(id)).use { it.moveToFirst() }
+        if (!existing) {
+            db.execSQL(
+                """INSERT OR IGNORE INTO profiles
+                   (id, username, display_name, avatar_url, bio, gender, country, is_online, is_verified, is_private, find_friends_enabled, last_seen, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)""",
+                arrayOf<Any>(
+                    id, username, displayName, avatarUrl.orEmpty(), bio,
+                    gender.orEmpty(), country.orEmpty(),
+                    if (isOnline) 1 else 0, if (isVerified) 1 else 0, if (isPrivate) 1 else 0,
+                    lastSeenIso, createdAtIso, updatedAtIso
+                )
+            )
+        } else {
+            db.execSQL(
+                """UPDATE profiles SET display_name = ?, username = ?, avatar_url = COALESCE(NULLIF(?, ''), avatar_url),
+                   bio = ?, gender = COALESCE(NULLIF(?, ''), gender), country = COALESCE(NULLIF(?, ''), country),
+                   is_online = ?, is_verified = ?, is_private = ?, last_seen = ?, updated_at = ?
+                   WHERE id = ?""",
+                arrayOf<Any>(
+                    displayName, username, avatarUrl.orEmpty(), bio,
+                    gender.orEmpty(), country.orEmpty(),
+                    if (isOnline) 1 else 0, if (isVerified) 1 else 0, if (isPrivate) 1 else 0,
+                    lastSeenIso, updatedAtIso, id
+                )
             )
         }
     }

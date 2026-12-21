@@ -22,11 +22,21 @@ import com.example.data.model.NotificationType
 import com.example.data.model.OfficialMessageItem
 import com.example.data.model.SupportTicketItem
 import com.example.data.model.SupportTicketReply
+import com.example.config.FirebaseClient
+import com.example.config.FirestoreCollections
+import com.example.data.model.OfficialSocialHandle
+import com.example.data.model.defaultOfficialSocialHandles
 import com.example.data.remote.AdminApiClient
 import com.example.moderation.ModerationService
 import com.example.security.CryptoUtils
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
@@ -48,6 +58,7 @@ class AdminModerationRepository(
     private val api = AdminApiClient(context, tokenProvider)
     private fun nowIso(): String = Instant.now().toString()
     private fun todayPrefix(): String = LocalDate.now(ZoneOffset.UTC).toString()
+    private fun isFirebaseSignedIn(): Boolean = FirebaseAuth.getInstance().currentUser != null
 
     // -------------------------------------------------------------------------
     // Admin Access, Role Resolution, 6-digit PIN Lock, 15m Idle Session
@@ -822,19 +833,41 @@ class AdminModerationRepository(
     suspend fun listOfficialMessagesForUser(userId: String): Pair<List<OfficialMessageItem>, Int> =
         withContext(Dispatchers.IO) {
             val db = dbHelper.readableDatabase
-            val lastRead = db.rawQuery("SELECT last_read_at FROM official_chat_user_state WHERE user_id = ?", arrayOf(userId))
-                .use { if (it.moveToFirst()) it.getString(0).orEmpty() else "" }
+            val (clearedAt, lastRead) = db.rawQuery(
+                "SELECT cleared_at, last_read_at FROM official_chat_user_state WHERE user_id = ?",
+                arrayOf(userId)
+            ).use {
+                if (it.moveToFirst()) it.getString(0).orEmpty() to it.getString(1).orEmpty()
+                else "" to ""
+            }
             val deletedIds = db.rawQuery("SELECT message_id FROM official_chat_user_deleted WHERE user_id = ?", arrayOf(userId))
                 .use { c -> buildSet { while (c.moveToNext()) add(c.getString(0)) } }
             val msgs = db.rawQuery(
-                "SELECT id, text, image_url, sender_id, sender_role, is_deleted, created_at, updated_at FROM official_messages WHERE is_deleted = 0 ORDER BY created_at ASC",
+                """SELECT id, text, image_url, sender_id, sender_role, is_deleted, created_at, updated_at,
+                          COALESCE(sender_email, ''), COALESCE(delivered_count, 0)
+                   FROM official_messages WHERE is_deleted = 0 ORDER BY created_at ASC""",
                 null
             ).use { c ->
                 buildList {
                     while (c.moveToNext()) {
                         val id = c.getString(0)
+                        val createdAt = c.getString(6)
                         if (id in deletedIds) continue
-                        add(OfficialMessageItem(id, c.getString(1).orEmpty(), c.getString(2)?.takeIf { it.isNotBlank() }, c.getString(3), c.getString(4), c.getInt(5) == 1, c.getString(6), c.getString(7)))
+                        if (clearedAt.isNotBlank() && createdAt.isNotBlank() && createdAt <= clearedAt) continue
+                        add(
+                            OfficialMessageItem(
+                                id = id,
+                                text = c.getString(1).orEmpty(),
+                                imageUrl = c.getString(2)?.takeIf { it.isNotBlank() },
+                                senderId = c.getString(3),
+                                senderRole = c.getString(4),
+                                isDeleted = c.getInt(5) == 1,
+                                createdAt = createdAt,
+                                updatedAt = c.getString(7),
+                                senderEmail = c.getString(8).orEmpty(),
+                                deliveredCount = c.getInt(9)
+                            )
+                        )
                     }
                 }
             }
@@ -842,12 +875,330 @@ class AdminModerationRepository(
             msgs to unread
         }
 
+    suspend fun reconcileRemoteOfficialMessages(remote: List<OfficialMessageItem>) = withContext(Dispatchers.IO) {
+        val db = dbHelper.writableDatabase
+        val remoteIds = remote.map { it.id }.toSet()
+        db.beginTransaction()
+        try {
+            for (m in remote) {
+                db.execSQL(
+                    """INSERT OR REPLACE INTO official_messages
+                       (id, text, image_url, sender_id, sender_email, sender_role, delivered_count, is_deleted, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    arrayOf<Any>(
+                        m.id,
+                        m.text,
+                        m.imageUrl.orEmpty(),
+                        m.senderId,
+                        m.senderEmail,
+                        m.senderRole,
+                        m.deliveredCount,
+                        if (m.isDeleted) 1 else 0,
+                        m.createdAt.ifBlank { nowIso() },
+                        m.updatedAt.ifBlank { m.createdAt.ifBlank { nowIso() } }
+                    )
+                )
+            }
+            if (remoteIds.isNotEmpty()) {
+                val localIds = db.rawQuery("SELECT id FROM official_messages", null).use { c ->
+                    buildList { while (c.moveToNext()) add(c.getString(0)) }
+                }
+                for (lid in localIds) {
+                    if (lid !in remoteIds && lid.startsWith("off_")) {
+                        db.execSQL("DELETE FROM official_messages WHERE id = ?", arrayOf(lid))
+                    }
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    suspend fun reconcileRemoteOfficialUserState(
+        userId: String,
+        clearedAt: String?,
+        lastReadAt: String?
+    ) = withContext(Dispatchers.IO) {
+        val db = dbHelper.writableDatabase
+        val existing = db.rawQuery(
+            "SELECT cleared_at, last_read_at FROM official_chat_user_state WHERE user_id = ?",
+            arrayOf(userId)
+        ).use {
+            if (it.moveToFirst()) it.getString(0) to it.getString(1) else null to null
+        }
+        val mergedCleared = maxOfNullableIso(existing.first, clearedAt)
+        val mergedRead = maxOfNullableIso(existing.second, lastReadAt)
+        db.execSQL(
+            "INSERT OR REPLACE INTO official_chat_user_state (user_id, cleared_at, last_read_at, updated_at) VALUES (?, ?, ?, ?)",
+            arrayOf<Any?>(userId, mergedCleared, mergedRead, nowIso())
+        )
+    }
+
+    suspend fun reconcileRemoteOfficialDeletedIds(userId: String, deletedIds: Set<String>) =
+        withContext(Dispatchers.IO) {
+            val db = dbHelper.writableDatabase
+            val now = nowIso()
+            db.beginTransaction()
+            try {
+                for (mid in deletedIds) {
+                    db.execSQL(
+                        "INSERT OR IGNORE INTO official_chat_user_deleted (user_id, message_id, deleted_at) VALUES (?, ?, ?)",
+                        arrayOf(userId, mid, now)
+                    )
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+
+    suspend fun hydrateFromAppConfigAndRest(): Pair<List<OfficialSocialHandle>, Boolean> = withContext(Dispatchers.IO) {
+        // 1. REST cold-start hydration (/api/app/config & /api/official-chat) if configured
+        api.fetchAppConfig()?.let { cfg ->
+            cfg.optJSONArray("announcements")?.let { arr ->
+                val list = buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                        add(
+                            AnnouncementItem(
+                                id = id,
+                                title = obj.optString("title").ifBlank { "Announcement" },
+                                message = obj.optString("message"),
+                                createdAt = obj.optString("createdAt").ifBlank { nowIso() },
+                                createdBy = obj.optString("createdBy"),
+                                createdByEmail = obj.optString("createdByEmail")
+                            )
+                        )
+                    }
+                }
+                if (list.isNotEmpty()) reconcileRemoteAnnouncements(list)
+            }
+            val rawHandles = cfg.optJSONArray("socialMediaHandles")?.toString()
+                ?: cfg.optJSONObject("settings")?.optJSONArray("socialMediaHandles")?.toString()
+            if (!rawHandles.isNullOrBlank()) {
+                saveLocalAppSetting("official_social_handles", rawHandles, "system")
+            }
+            if (cfg.has("officialChatModeratorsEnabled")) {
+                saveLocalAppSetting(
+                    "official_chat_moderators_enabled",
+                    cfg.optBoolean("officialChatModeratorsEnabled").toString(),
+                    "system"
+                )
+            }
+        }
+        api.fetchOfficialMessages()?.let { arr ->
+            val list = buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    add(
+                        OfficialMessageItem(
+                            id = id,
+                            text = obj.optString("text"),
+                            imageUrl = obj.optString("imageUrl").takeIf { it.isNotBlank() },
+                            senderId = obj.optString("senderId").ifBlank { "system" },
+                            senderRole = obj.optString("senderRole").ifBlank { "super_admin" },
+                            isDeleted = obj.optBoolean("isDeleted", false),
+                            createdAt = obj.optString("createdAt").ifBlank { nowIso() },
+                            updatedAt = obj.optString("updatedAt").ifBlank { nowIso() },
+                            senderEmail = obj.optString("senderEmail"),
+                            deliveredCount = obj.optInt("deliveredCount", 0)
+                        )
+                    )
+                }
+            }
+            if (list.isNotEmpty()) reconcileRemoteOfficialMessages(list)
+        }
+        loadLocalOfficialConfig()
+    }
+
+    fun loadLocalOfficialConfig(): Pair<List<OfficialSocialHandle>, Boolean> {
+        val db = dbHelper.readableDatabase
+        val handlesRaw = db.rawQuery("SELECT value FROM app_settings WHERE key = ?", arrayOf("official_social_handles"))
+            .use { if (it.moveToFirst()) it.getString(0) else null }
+        val modsRaw = db.rawQuery("SELECT value FROM app_settings WHERE key = ?", arrayOf("official_chat_moderators_enabled"))
+            .use { if (it.moveToFirst()) it.getString(0) else null }
+        return parseOfficialSocialHandles(handlesRaw) to (modsRaw == "true")
+    }
+
+    fun saveLocalAppSetting(key: String, value: String, actorId: String) {
+        dbHelper.writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO app_settings (key, value, updated_by, updated_at) VALUES (?, ?, ?, ?)",
+            arrayOf(key, value, actorId, nowIso())
+        )
+    }
+
+    fun parseOfficialSocialHandles(raw: Any?): List<OfficialSocialHandle> {
+        val defaults = defaultOfficialSocialHandles()
+        if (raw == null) return defaults
+        return runCatching {
+            val parsed = when (raw) {
+                is String -> {
+                    val trimmed = raw.trim()
+                    if (trimmed.startsWith("[")) {
+                        val arr = JSONArray(trimmed)
+                        buildList {
+                            for (i in 0 until arr.length()) {
+                                val obj = arr.optJSONObject(i) ?: continue
+                                val url = obj.optString("url").trim()
+                                val handle = obj.optString("handle").trim()
+                                val platform = obj.optString("platform").ifBlank { "link" }
+                                val label = obj.optString("label").ifBlank { platform.replaceFirstChar { it.uppercase() } }
+                                if (url.isNotBlank() || handle.isNotBlank()) {
+                                    add(OfficialSocialHandle(platform, label, handle, url))
+                                }
+                            }
+                        }
+                    } else if (trimmed.startsWith("{")) {
+                        val obj = JSONObject(trimmed)
+                        obj.keys().asSequence().mapNotNull { key ->
+                            val value = obj.optString(key).trim()
+                            if (value.isBlank()) null
+                            else {
+                                val url = if (value.startsWith("http")) value else "https://$value"
+                                OfficialSocialHandle(key, key.replaceFirstChar { it.uppercase() }, value, url)
+                            }
+                        }.toList()
+                    } else emptyList()
+                }
+                is List<*> -> raw.mapNotNull { entry ->
+                    val map = entry as? Map<*, *> ?: return@mapNotNull null
+                    val platform = map["platform"]?.toString()?.trim().orEmpty().ifBlank { "link" }
+                    val label = map["label"]?.toString()?.trim().orEmpty().ifBlank { platform.replaceFirstChar { it.uppercase() } }
+                    val handle = map["handle"]?.toString()?.trim().orEmpty()
+                    val url = map["url"]?.toString()?.trim().orEmpty()
+                    if (handle.isBlank() && url.isBlank()) null
+                    else OfficialSocialHandle(platform, label, handle, url)
+                }
+                is Map<*, *> -> raw.entries.mapNotNull { (k, v) ->
+                    val key = k?.toString()?.trim().orEmpty()
+                    val value = v?.toString()?.trim().orEmpty()
+                    if (key.isBlank() || value.isBlank()) null
+                    else {
+                        val url = if (value.startsWith("http")) value else "https://$value"
+                        OfficialSocialHandle(key, key.replaceFirstChar { it.uppercase() }, value, url)
+                    }
+                }
+                else -> emptyList()
+            }
+            parsed.ifEmpty { defaults }
+        }.getOrDefault(defaults)
+    }
+
+    fun serializeOfficialSocialHandles(handles: List<OfficialSocialHandle>): String {
+        val arr = JSONArray()
+        handles.forEach { h ->
+            arr.put(
+                JSONObject()
+                    .put("platform", h.platform)
+                    .put("label", h.label)
+                    .put("handle", h.handle)
+                    .put("url", h.url)
+            )
+        }
+        return arr.toString()
+    }
+
+    suspend fun updateOfficialConfig(
+        adminToken: String,
+        adminId: String,
+        moderatorsEnabled: Boolean,
+        handles: List<OfficialSocialHandle>
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(requireAndRefreshAdminSession(adminToken, setOf(AdminRole.SUPER_ADMIN)) != null) { "Super Admin only." }
+            val json = serializeOfficialSocialHandles(handles)
+            saveLocalAppSetting("official_chat_moderators_enabled", moderatorsEnabled.toString(), adminId)
+            saveLocalAppSetting("official_social_handles", json, adminId)
+
+            val fs = FirebaseClient.getFirestore(context)
+            if (fs != null && isFirebaseSignedIn()) {
+                val handleMaps = handles.map { h ->
+                    hashMapOf(
+                        "platform" to h.platform,
+                        "label" to h.label,
+                        "handle" to h.handle,
+                        "url" to h.url
+                    )
+                }
+                runCatching {
+                    fs.collection(FirestoreCollections.APP_CONFIG)
+                        .document("settings")
+                        .set(
+                            hashMapOf(
+                                "officialChatModeratorsEnabled" to moderatorsEnabled,
+                                "socialMediaHandles" to handleMaps,
+                                "updatedBy" to adminId,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            ),
+                            SetOptions.merge()
+                        ).await()
+                }
+            }
+            api.syncAppConfig("officialChatModeratorsEnabled", moderatorsEnabled.toString(), adminToken)
+            api.syncAppConfig("socialMediaHandles", json, adminToken)
+            logAudit(adminId, "settings", "app_config_update", "Updated official config & social handles", null)
+            Unit
+        }
+    }
+
     suspend fun markOfficialChatRead(userId: String) = withContext(Dispatchers.IO) {
         val now = nowIso()
+        val existingCleared = dbHelper.readableDatabase.rawQuery(
+            "SELECT cleared_at FROM official_chat_user_state WHERE user_id = ?",
+            arrayOf(userId)
+        ).use { if (it.moveToFirst()) it.getString(0) else null }
         dbHelper.writableDatabase.execSQL(
-            "INSERT OR REPLACE INTO official_chat_user_state (user_id, last_read_at, updated_at) VALUES (?, ?, ?)",
-            arrayOf(userId, now, now)
+            "INSERT OR REPLACE INTO official_chat_user_state (user_id, cleared_at, last_read_at, updated_at) VALUES (?, ?, ?, ?)",
+            arrayOf<Any?>(userId, existingCleared, now, now)
         )
+        val fs = FirebaseClient.getFirestore(context)
+        if (fs != null && isFirebaseSignedIn()) {
+            runCatching {
+                fs.collection(FirestoreCollections.USERS)
+                    .document(userId)
+                    .collection(FirestoreCollections.USER_OFFICIAL_CHAT_STATE)
+                    .document("state")
+                    .set(
+                        hashMapOf<String, Any>(
+                            "userId" to userId,
+                            "lastReadAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        ),
+                        SetOptions.merge()
+                    ).await()
+            }
+        }
+        api.syncOfficialChatRead()
+    }
+
+    suspend fun clearOfficialChatForMe(userId: String) = withContext(Dispatchers.IO) {
+        val now = nowIso()
+        dbHelper.writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO official_chat_user_state (user_id, cleared_at, last_read_at, updated_at) VALUES (?, ?, ?, ?)",
+            arrayOf(userId, now, now, now)
+        )
+        val fs = FirebaseClient.getFirestore(context)
+        if (fs != null && isFirebaseSignedIn()) {
+            runCatching {
+                fs.collection(FirestoreCollections.USERS)
+                    .document(userId)
+                    .collection(FirestoreCollections.USER_OFFICIAL_CHAT_STATE)
+                    .document("state")
+                    .set(
+                        hashMapOf<String, Any>(
+                            "userId" to userId,
+                            "clearedAt" to FieldValue.serverTimestamp(),
+                            "lastReadAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        ),
+                        SetOptions.merge()
+                    ).await()
+            }
+        }
+        api.syncOfficialChatClear()
     }
 
     suspend fun deleteOfficialMessageForMe(userId: String, messageId: String) = withContext(Dispatchers.IO) {
@@ -855,30 +1206,85 @@ class AdminModerationRepository(
             "INSERT OR REPLACE INTO official_chat_user_deleted (user_id, message_id, deleted_at) VALUES (?, ?, ?)",
             arrayOf(userId, messageId, nowIso())
         )
+        val fs = FirebaseClient.getFirestore(context)
+        if (fs != null && isFirebaseSignedIn()) {
+            runCatching {
+                fs.collection(FirestoreCollections.USERS)
+                    .document(userId)
+                    .collection(FirestoreCollections.USER_OFFICIAL_DELETED_MESSAGES)
+                    .document(messageId)
+                    .set(
+                        hashMapOf(
+                            "messageId" to messageId,
+                            "deletedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+            }
+        }
+        api.syncOfficialDeleteForMe(messageId)
     }
 
-    suspend fun sendOfficialMessage(adminToken: String, adminId: String, adminRole: AdminRole, text: String, imageUrl: String?): Result<Unit> =
+    suspend fun sendOfficialMessage(
+        adminToken: String,
+        adminId: String,
+        adminRole: AdminRole,
+        text: String,
+        imageUrl: String?,
+        adminEmail: String = ""
+    ): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
                 require(requireAndRefreshAdminSession(adminToken, setOf(AdminRole.SUPER_ADMIN, AdminRole.MODERATOR)) != null) { "Unauthorized" }
+                if (adminRole == AdminRole.MODERATOR) {
+                    val (_, modsEnabled) = loadLocalOfficialConfig()
+                    require(modsEnabled) { "Moderators cannot post in Official Chat until enabled by Super Admin." }
+                }
                 require(text.isNotBlank() || !imageUrl.isNullOrBlank()) { "Enter a message or attach an image." }
                 val db = dbHelper.writableDatabase
                 val id = CryptoUtils.generateId("off")
                 val now = nowIso()
+                val safeEmail = adminEmail.ifBlank {
+                    db.rawQuery("SELECT email FROM users WHERE id = ? LIMIT 1", arrayOf(adminId))
+                        .use { if (it.moveToFirst()) it.getString(0).orEmpty() else "" }
+                }
+                val allUsers = db.rawQuery("SELECT id FROM users", null).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+                val deliveredCount = allUsers.size.coerceAtLeast(1)
                 db.execSQL(
                     """INSERT INTO official_messages
-                       (id, text, image_url, sender_id, sender_role, delivered_count, is_deleted, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)""",
-                    arrayOf<Any>(id, text.trim(), imageUrl.orEmpty(), adminId, adminRole.wire, now, now)
+                       (id, text, image_url, sender_id, sender_email, sender_role, delivered_count, is_deleted, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                    arrayOf<Any>(id, text.trim(), imageUrl.orEmpty(), adminId, safeEmail, adminRole.wire, deliveredCount, now, now)
                 )
-                // Also post dismissible announcement banner
-                db.execSQL(
-                    "INSERT INTO announcements (id, title, message, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
-                    arrayOf(CryptoUtils.generateId("ann"), "LiveConnect Official", text.trim().take(200), adminId, now)
-                )
-                val allUsers = db.rawQuery("SELECT id FROM users", null).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+                val fs = FirebaseClient.getFirestore(context)
+                if (fs != null && isFirebaseSignedIn()) {
+                    val fsPayload = hashMapOf<String, Any>(
+                        "id" to id,
+                        "text" to text.trim().take(4000),
+                        "senderId" to adminId,
+                        "senderRole" to adminRole.wire,
+                        "deliveredCount" to deliveredCount,
+                        "isDeleted" to false,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    val safeImg = imageUrl?.trim()?.takeIf { it.isNotBlank() && !it.startsWith("data:") && it.length <= 1024 }
+                    if (safeImg != null) fsPayload["imageUrl"] = safeImg
+                    if (safeEmail.isNotBlank() && safeEmail.length <= 254) fsPayload["senderEmail"] = safeEmail
+                    runCatching {
+                        fs.collection(FirestoreCollections.OFFICIAL_MESSAGES).document(id).set(fsPayload).await()
+                    }
+                }
                 for (uid in allUsers.take(300)) {
-                    notificationsRepo.createNotification(uid, adminId, NotificationType.OFFICIAL_CHAT, "LiveConnect Official", text.trim().take(120), id)
+                    notificationsRepo.createNotification(
+                        userId = uid,
+                        actorId = adminId,
+                        type = NotificationType.OFFICIAL_CHAT,
+                        title = "LiveConnect Official",
+                        message = text.trim().ifBlank { "Shared an image" }.take(120),
+                        referenceId = id,
+                        actorDisplayName = "LiveConnect Official",
+                        actorUsername = "official"
+                    )
                 }
                 logAudit(adminId, "all_users", "official_message_send", text.trim().take(120), null)
                 api.syncOfficialMessage(JSONObject().put("id", id).put("text", text.trim()).put("imageUrl", imageUrl.orEmpty()), adminToken)
@@ -891,6 +1297,19 @@ class AdminModerationRepository(
             runCatching {
                 require(requireAndRefreshAdminSession(adminToken, setOf(AdminRole.SUPER_ADMIN, AdminRole.MODERATOR)) != null) { "Unauthorized" }
                 dbHelper.writableDatabase.execSQL("UPDATE official_messages SET text = ?, updated_at = ? WHERE id = ?", arrayOf(newText.trim(), nowIso(), id))
+                val fs = FirebaseClient.getFirestore(context)
+                if (fs != null && isFirebaseSignedIn()) {
+                    runCatching {
+                        fs.collection(FirestoreCollections.OFFICIAL_MESSAGES)
+                            .document(id)
+                            .update(
+                                mapOf(
+                                    "text" to newText.trim().take(4000),
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).await()
+                    }
+                }
                 logAudit(adminId, id, "official_message_edit", newText.trim().take(120), null)
                 Unit
             }
@@ -902,22 +1321,152 @@ class AdminModerationRepository(
                 require(requireAndRefreshAdminSession(adminToken, setOf(AdminRole.SUPER_ADMIN, AdminRole.MODERATOR)) != null) { "Unauthorized" }
                 val now = nowIso()
                 dbHelper.writableDatabase.execSQL("UPDATE official_messages SET is_deleted = 1, deleted_by = ?, deleted_at = ?, updated_at = ? WHERE id = ?", arrayOf(adminId, now, now, id))
+                val fs = FirebaseClient.getFirestore(context)
+                if (fs != null && isFirebaseSignedIn()) {
+                    runCatching {
+                        fs.collection(FirestoreCollections.OFFICIAL_MESSAGES)
+                            .document(id)
+                            .update(
+                                mapOf(
+                                    "isDeleted" to true,
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).await()
+                    }
+                }
                 logAudit(adminId, id, "official_message_delete", "Removed official message", null)
                 Unit
             }
         }
+
+    suspend fun createAnnouncement(
+        adminToken: String,
+        adminId: String,
+        adminEmail: String,
+        title: String,
+        message: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(requireAndRefreshAdminSession(adminToken, setOf(AdminRole.SUPER_ADMIN)) != null) { "Super Admin only." }
+            val cleanTitle = title.trim().ifBlank { "LiveConnect Announcement" }.take(120)
+            val cleanMsg = message.trim().take(600)
+            require(cleanMsg.isNotEmpty()) { "Enter an announcement message." }
+            val id = CryptoUtils.generateId("ann")
+            val now = nowIso()
+            val db = dbHelper.writableDatabase
+            db.execSQL(
+                "INSERT INTO announcements (id, title, message, created_by, created_by_email, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                arrayOf(id, cleanTitle, cleanMsg, adminId, adminEmail, now)
+            )
+            val fs = FirebaseClient.getFirestore(context)
+            if (fs != null && isFirebaseSignedIn()) {
+                runCatching {
+                    fs.collection(FirestoreCollections.ANNOUNCEMENTS)
+                        .document(id)
+                        .set(
+                            hashMapOf(
+                                "id" to id,
+                                "title" to cleanTitle,
+                                "message" to cleanMsg,
+                                "createdBy" to adminId,
+                                "createdByEmail" to adminEmail,
+                                "createdAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                }
+            }
+            val allUsers = db.rawQuery("SELECT id FROM users", null).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+            for (uid in allUsers.take(300)) {
+                notificationsRepo.createNotification(
+                    userId = uid,
+                    actorId = adminId,
+                    type = NotificationType.ANNOUNCEMENT,
+                    title = cleanTitle,
+                    message = cleanMsg.take(160),
+                    referenceId = id,
+                    actorDisplayName = "LiveConnect Official",
+                    actorUsername = "official"
+                )
+            }
+            api.syncAnnouncementCreate(
+                JSONObject().put("id", id).put("title", cleanTitle).put("message", cleanMsg),
+                adminToken
+            )
+            logAudit(adminId, id, "announcement_create", cleanTitle, null)
+            Unit
+        }
+    }
+
+    suspend fun deleteAnnouncement(adminToken: String, adminId: String, announcementId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                require(requireAndRefreshAdminSession(adminToken, setOf(AdminRole.SUPER_ADMIN)) != null) { "Super Admin only." }
+                dbHelper.writableDatabase.execSQL("DELETE FROM announcements WHERE id = ?", arrayOf(announcementId))
+                val fs = FirebaseClient.getFirestore(context)
+                if (fs != null && isFirebaseSignedIn()) {
+                    runCatching {
+                        fs.collection(FirestoreCollections.ANNOUNCEMENTS).document(announcementId).delete().await()
+                    }
+                }
+                api.syncAnnouncementDelete(announcementId, adminToken)
+                logAudit(adminId, announcementId, "announcement_delete", "Deleted announcement", null)
+                Unit
+            }
+        }
+
+    suspend fun reconcileRemoteAnnouncements(remote: List<AnnouncementItem>) = withContext(Dispatchers.IO) {
+        val db = dbHelper.writableDatabase
+        val remoteIds = remote.map { it.id }.toSet()
+        db.beginTransaction()
+        try {
+            for (a in remote) {
+                db.execSQL(
+                    "INSERT OR REPLACE INTO announcements (id, title, message, created_by, created_by_email, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    arrayOf(a.id, a.title, a.message, a.createdBy.ifBlank { "admin" }, a.createdByEmail, a.createdAt.ifBlank { nowIso() })
+                )
+            }
+            if (remoteIds.isNotEmpty()) {
+                val localIds = db.rawQuery("SELECT id FROM announcements", null).use { c ->
+                    buildList { while (c.moveToNext()) add(c.getString(0)) }
+                }
+                for (lid in localIds) {
+                    if (lid !in remoteIds && lid.startsWith("ann_")) {
+                        db.execSQL("DELETE FROM announcements WHERE id = ?", arrayOf(lid))
+                    }
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    suspend fun listAllAnnouncements(): List<AnnouncementItem> = withContext(Dispatchers.IO) {
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT id, title, message, created_at, COALESCE(created_by, ''), COALESCE(created_by_email, '') FROM announcements ORDER BY created_at DESC LIMIT 20",
+            null
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(AnnouncementItem(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5)))
+                }
+            }
+        }
+    }
 
     suspend fun listActiveAnnouncements(userId: String): List<AnnouncementItem> = withContext(Dispatchers.IO) {
         val dismissed = dbHelper.readableDatabase.rawQuery(
             "SELECT value FROM app_settings WHERE key = ?", arrayOf("dismissed_ann_$userId")
         ).use { if (it.moveToFirst()) it.getString(0).orEmpty() else "" }.split(",").filter { it.isNotBlank() }.toSet()
         dbHelper.readableDatabase.rawQuery(
-            "SELECT id, title, message, created_at FROM announcements ORDER BY created_at DESC LIMIT 5", null
+            "SELECT id, title, message, created_at, COALESCE(created_by, ''), COALESCE(created_by_email, '') FROM announcements ORDER BY created_at DESC LIMIT 10", null
         ).use { c ->
             buildList {
                 while (c.moveToNext()) {
                     val id = c.getString(0)
-                    if (id !in dismissed) add(AnnouncementItem(id, c.getString(1), c.getString(2), c.getString(3)))
+                    if (id !in dismissed) {
+                        add(AnnouncementItem(id, c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5)))
+                    }
                 }
             }
         }
@@ -940,13 +1489,121 @@ class AdminModerationRepository(
                 require(message.trim().length >= 5) { "Please describe your issue." }
                 val id = CryptoUtils.generateId("tkt")
                 val now = nowIso()
+                val safeCategory = category.trim().take(48).ifBlank { "general" }
+                val safeSubject = subject.trim().ifBlank { "Support Request" }.take(140)
+                val safeMessage = message.trim().take(3000)
                 dbHelper.writableDatabase.execSQL(
                     """INSERT INTO support_tickets (id, user_id, user_email, username, display_name, category, subject, message, status, created_at, updated_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)""",
-                    arrayOf(id, userId, email, username, displayName, category, subject.trim().ifBlank { "Support Request" }, message.trim(), now, now)
+                    arrayOf(id, userId, email, username, displayName, safeCategory, safeSubject, safeMessage, now, now)
                 )
-                api.syncTicketCreate(JSONObject().put("id", id).put("category", category).put("subject", subject).put("message", message))
+                val fs = FirebaseClient.getFirestore(context)
+                if (fs != null && isFirebaseSignedIn()) {
+                    runCatching {
+                        fs.collection(FirestoreCollections.SUPPORT_TICKETS)
+                            .document(id)
+                            .set(
+                                hashMapOf(
+                                    "id" to id,
+                                    "userId" to userId,
+                                    "category" to safeCategory,
+                                    "subject" to safeSubject,
+                                    "message" to safeMessage,
+                                    "status" to "open",
+                                    "createdAt" to now,
+                                    "updatedAt" to now
+                                )
+                            ).await()
+                    }
+                }
+                api.syncTicketCreate(JSONObject().put("id", id).put("category", safeCategory).put("subject", safeSubject).put("message", safeMessage))
                 id
+            }
+        }
+
+    suspend fun reconcileRemoteTickets(remote: List<SupportTicketItem>) = withContext(Dispatchers.IO) {
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            for (t in remote) {
+                val existingProfile = db.rawQuery(
+                    "SELECT email, COALESCE(p.username, ''), COALESCE(p.display_name, u.email) FROM users u LEFT JOIN profiles p ON p.id = u.id WHERE u.id = ? LIMIT 1",
+                    arrayOf(t.userId)
+                ).use {
+                    if (it.moveToFirst()) Triple(it.getString(0).orEmpty(), it.getString(1).orEmpty(), it.getString(2).orEmpty())
+                    else Triple("", "", "")
+                }
+                val email = t.userEmail.ifBlank { existingProfile.first }
+                val uname = t.username.ifBlank { existingProfile.second }
+                val dname = t.displayName.ifBlank { existingProfile.third.ifBlank { "User" } }
+                db.execSQL(
+                    """INSERT OR REPLACE INTO support_tickets
+                       (id, user_id, user_email, username, display_name, category, subject, message, status, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    arrayOf(t.id, t.userId, email, uname, dname, t.category, t.subject, t.message, t.status, t.createdAt, t.updatedAt)
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    suspend fun reconcileRemoteTicketReplies(ticketId: String, replies: List<SupportTicketReply>) =
+        withContext(Dispatchers.IO) {
+            val db = dbHelper.writableDatabase
+            db.beginTransaction()
+            try {
+                for (r in replies) {
+                    db.execSQL(
+                        "INSERT OR REPLACE INTO support_ticket_replies (id, ticket_id, sender_id, sender_role, sender_name, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        arrayOf(r.id, ticketId, r.senderId, r.senderRole, r.senderName, r.message, r.createdAt)
+                    )
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+
+    suspend fun refreshTicketRepliesFromFirestore(ticketId: String): List<SupportTicketReply> =
+        withContext(Dispatchers.IO) {
+            val fs = FirebaseClient.getFirestore(context)
+            if (fs != null && isFirebaseSignedIn()) {
+                val remote = runCatching {
+                    val snap = fs.collection(FirestoreCollections.SUPPORT_TICKETS)
+                        .document(ticketId)
+                        .collection(FirestoreCollections.SUPPORT_TICKET_REPLIES)
+                        .orderBy("createdAt")
+                        .limit(100)
+                        .get()
+                        .await()
+                    snap.documents.map { d ->
+                        val createdIso = d.getTimestamp("createdAt")?.toDate()?.toInstant()?.toString()
+                            ?: d.getString("createdAt")
+                            ?: nowIso()
+                        SupportTicketReply(
+                            id = d.getString("id") ?: d.id,
+                            ticketId = ticketId,
+                            senderId = d.getString("senderId").orEmpty(),
+                            senderRole = d.getString("senderRole") ?: "user",
+                            senderName = d.getString("senderName") ?: "Support",
+                            message = d.getString("message").orEmpty(),
+                            createdAt = createdIso
+                        )
+                    }
+                }.getOrNull()
+                if (!remote.isNullOrEmpty()) {
+                    reconcileRemoteTicketReplies(ticketId, remote)
+                }
+            }
+            dbHelper.readableDatabase.rawQuery(
+                "SELECT id, ticket_id, sender_id, sender_role, sender_name, message, created_at FROM support_ticket_replies WHERE ticket_id = ? ORDER BY created_at ASC",
+                arrayOf(ticketId)
+            ).use { rc ->
+                buildList {
+                    while (rc.moveToNext()) add(SupportTicketReply(rc.getString(0), rc.getString(1), rc.getString(2), rc.getString(3), rc.getString(4), rc.getString(5), rc.getString(6)))
+                }
             }
         }
 
@@ -982,33 +1639,96 @@ class AdminModerationRepository(
     suspend fun replyTicket(ticketId: String, senderId: String, senderRole: String, senderName: String, message: String, adminToken: String? = null): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                require(message.trim().isNotBlank()) { "Reply cannot be empty." }
+                val clean = message.trim()
+                require(clean.isNotBlank()) { "Reply cannot be empty." }
                 val db = dbHelper.writableDatabase
                 val now = nowIso()
                 val rid = CryptoUtils.generateId("trp")
                 db.execSQL(
                     "INSERT INTO support_ticket_replies (id, ticket_id, sender_id, sender_role, sender_name, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    arrayOf(rid, ticketId, senderId, senderRole, senderName, message.trim(), now)
+                    arrayOf(rid, ticketId, senderId, senderRole, senderName, clean, now)
                 )
-                val newStatus = if (senderRole == "user") "open" else "answered"
-                db.execSQL("UPDATE support_tickets SET status = ?, updated_at = ? WHERE id = ?", arrayOf(newStatus, now, ticketId))
+                val newLocalStatus = if (senderRole == "user") "open" else "answered"
+                db.execSQL("UPDATE support_tickets SET status = ?, updated_at = ? WHERE id = ?", arrayOf(newLocalStatus, now, ticketId))
+
+                val fs = FirebaseClient.getFirestore(context)
+                if (fs != null && isFirebaseSignedIn()) {
+                    val replyPayload = hashMapOf(
+                        "id" to rid,
+                        "ticketId" to ticketId,
+                        "senderId" to senderId,
+                        "senderRole" to senderRole,
+                        "senderName" to senderName.ifBlank { "Support" },
+                        "message" to clean.take(3000),
+                        "createdAt" to now
+                    )
+                    runCatching {
+                        fs.collection(FirestoreCollections.SUPPORT_TICKETS)
+                            .document(ticketId)
+                            .collection(FirestoreCollections.SUPPORT_TICKET_REPLIES)
+                            .document(rid)
+                            .set(replyPayload)
+                            .await()
+                        val ticketPatch = if (senderRole == "user") {
+                            mapOf("updatedAt" to now)
+                        } else {
+                            // firestore.rules strictly requires status in ['open', 'closed']
+                            mapOf("status" to "open", "updatedAt" to now)
+                        }
+                        fs.collection(FirestoreCollections.SUPPORT_TICKETS)
+                            .document(ticketId)
+                            .update(ticketPatch)
+                            .await()
+                    }
+                }
+
                 if (senderRole != "user") {
                     val ownerId = db.rawQuery("SELECT user_id FROM support_tickets WHERE id = ?", arrayOf(ticketId)).use { if (it.moveToFirst()) it.getString(0) else null }
                     if (ownerId != null) {
-                        notificationsRepo.createNotification(ownerId, senderId, NotificationType.SUPPORT_REPLY, "Support Reply", message.trim().take(120), ticketId)
+                        notificationsRepo.createNotification(
+                            userId = ownerId,
+                            actorId = senderId,
+                            type = NotificationType.SUPPORT_REPLY,
+                            title = "Support Reply",
+                            message = clean.take(120),
+                            referenceId = ticketId,
+                            actorDisplayName = "LiveConnect Support",
+                            actorUsername = "support"
+                        )
                     }
-                    logAudit(senderId, ownerId ?: ticketId, "ticket_reply", message.trim().take(120), null)
+                    logAudit(senderId, ownerId ?: ticketId, "ticket_reply", clean.take(120), null)
                 }
-                api.syncTicketReply(ticketId, JSONObject().put("message", message.trim()), adminToken)
+                api.syncTicketReply(ticketId, JSONObject().put("message", clean), adminToken)
                 Unit
             }
         }
 
     suspend fun setTicketStatus(ticketId: String, status: String, actorId: String, adminToken: String? = null) =
         withContext(Dispatchers.IO) {
-            dbHelper.writableDatabase.execSQL("UPDATE support_tickets SET status = ?, updated_at = ? WHERE id = ?", arrayOf(status, nowIso(), ticketId))
-            if (adminToken != null) logAudit(actorId, ticketId, "ticket_$status", "Ticket status set to $status", null)
+            val now = nowIso()
+            val normalizedLocal = status.trim().lowercase().ifBlank { "open" }
+            val fsStatus = if (normalizedLocal == "closed" || normalizedLocal == "resolved") "closed" else "open"
+            dbHelper.writableDatabase.execSQL("UPDATE support_tickets SET status = ?, updated_at = ? WHERE id = ?", arrayOf(normalizedLocal, now, ticketId))
+            val fs = FirebaseClient.getFirestore(context)
+            if (fs != null && isFirebaseSignedIn() && adminToken != null) {
+                runCatching {
+                    fs.collection(FirestoreCollections.SUPPORT_TICKETS)
+                        .document(ticketId)
+                        .update(mapOf("status" to fsStatus, "updatedAt" to now))
+                        .await()
+                }
+            }
+            api.syncTicketStatus(ticketId, normalizedLocal, adminToken)
+            if (adminToken != null) logAudit(actorId, ticketId, "ticket_$normalizedLocal", "Ticket status set to $normalizedLocal", null)
         }
+
+    private fun maxOfNullableIso(a: String?, b: String?): String? {
+        val ca = a?.takeIf { it.isNotBlank() }
+        val cb = b?.takeIf { it.isNotBlank() }
+        if (ca == null) return cb
+        if (cb == null) return ca
+        return if (ca >= cb) ca else cb
+    }
 
     // -------------------------------------------------------------------------
     // User Moderation Status & Appeals

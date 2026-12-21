@@ -187,8 +187,11 @@ class ChatRepository(
                             username = mc.getString(2).orEmpty()
                             avatarUrl = mc.getString(3)
                             isVerified = mc.getInt(4) == 1
-                            isOnline = mc.getInt(5) == 1
                             lastSeen = mc.getString(6).orEmpty()
+                            isOnline = com.example.social.PresenceFormatter.isEffectivelyOnline(
+                                isOnline = mc.getInt(5) == 1,
+                                lastSeenIso = lastSeen
+                            )
                         }
                     }
                 }
@@ -541,24 +544,63 @@ class ChatRepository(
                 arrayOf(conversationId)
             )
 
-            // Save in-app notifications for other members & mentions
-            val senderName = db.rawQuery("SELECT display_name FROM profiles WHERE id = ?", arrayOf(senderId))
-                .use { if (it.moveToFirst()) it.getString(0) else "Someone" }
+            // Save in-app & Firestore notifications for other members (skipping blocked pairs)
+            val senderInfo = db.rawQuery(
+                "SELECT display_name, username, avatar_url FROM profiles WHERE id = ?",
+                arrayOf(senderId)
+            ).use {
+                if (it.moveToFirst()) {
+                    Triple(
+                        it.getString(0)?.takeIf { s -> s.isNotBlank() } ?: "Someone",
+                        it.getString(1).orEmpty(),
+                        it.getString(2)?.takeIf { s -> s.isNotBlank() }
+                    )
+                } else Triple("Someone", "", null)
+            }
+            val senderName = senderInfo.first
+            val blocked = socialRepo.getBlockedIdsBothWays(senderId)
+            val fs = FirebaseClient.getFirestore(context)
             val members = getConversationMembers(conversationId)
             for (m in members) {
-                if (m.userId == senderId) continue
+                if (m.userId == senderId || m.userId in blocked) continue
                 val isMentioned = m.username.isNotBlank() && mentions.any { it.equals(m.username, ignoreCase = true) }
                 val notifId = CryptoUtils.generateId("ntf")
+                val notifTitle = if (isMentioned) "$senderName mentioned you" else senderName
+                val notifBody = content.trim().ifBlank { "Sent an attachment" }.take(120)
                 db.execSQL(
                     """INSERT INTO notifications (id, user_id, actor_id, type, title, message, reference_id, is_read, created_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)""",
                     arrayOf(
                         notifId, m.userId, senderId,
-                        if (isMentioned) "mention" else "message",
-                        if (isMentioned) "$senderName mentioned you" else senderName,
-                        content.take(120), conversationId, now
+                        "message",
+                        notifTitle.take(160),
+                        notifBody, conversationId, now
                     )
                 )
+                if (fs != null && isFirebaseSignedIn()) {
+                    val payload = hashMapOf<String, Any>(
+                        "id" to notifId,
+                        "userId" to m.userId,
+                        "actorId" to senderId,
+                        "actorDisplayName" to senderName.take(80),
+                        "actorUsername" to senderInfo.second.take(32),
+                        "type" to "message",
+                        "title" to notifTitle.take(160),
+                        "message" to notifBody,
+                        "referenceId" to conversationId,
+                        "isRead" to false,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                    val safeAvatar = senderInfo.third?.takeIf { !it.startsWith("data:") && it.length <= 1024 }
+                    if (!safeAvatar.isNullOrBlank()) payload["actorAvatarUrl"] = safeAvatar
+                    runCatching {
+                        fs.collection(FirestoreCollections.USERS)
+                            .document(m.userId)
+                            .collection(FirestoreCollections.USER_NOTIFICATIONS)
+                            .document(notifId)
+                            .set(payload)
+                    }
+                }
             }
 
             api.sendMessage(
@@ -884,7 +926,10 @@ class ChatRepository(
                             username = c.getString(4).orEmpty(),
                             avatarUrl = c.getString(5),
                             isVerified = c.getInt(6) == 1,
-                            isOnline = c.getInt(7) == 1,
+                            isOnline = com.example.social.PresenceFormatter.isEffectivelyOnline(
+                                isOnline = c.getInt(7) == 1,
+                                lastSeenIso = c.getString(8)
+                            ),
                             lastSeen = c.getString(8).orEmpty()
                         )
                     )

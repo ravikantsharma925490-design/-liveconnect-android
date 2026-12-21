@@ -88,7 +88,7 @@ fun AuthScreen(
     onForgotPassword: (String) -> Unit,
     onClearSavedHint: () -> Unit,
     onContinueGoogle: (android.content.Context) -> Unit,
-    onContinuePasskey: () -> Unit,
+    onContinuePasskey: (android.content.Context) -> Unit,
     onClearError: () -> Unit
 ) {
     val context = LocalContext.current
@@ -346,7 +346,7 @@ fun AuthScreen(
 
                     if (!isSignup) {
                         TextButton(
-                            onClick = onContinuePasskey,
+                            onClick = { onContinuePasskey(context) },
                             modifier = Modifier.fillMaxWidth().height(48.dp).testTag("auth_passkey_button")
                         ) {
                             Icon(Icons.Outlined.Fingerprint, contentDescription = null, modifier = Modifier.size(20.dp))

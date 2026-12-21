@@ -57,6 +57,7 @@ import com.example.data.model.FollowRelationState
 import com.example.data.model.MUTUAL_FOLLOW_LOCK_MESSAGE
 import com.example.data.model.SocialUserCard
 import com.example.data.model.canChatOrCall
+import com.example.social.PresenceFormatter
 import com.example.ui.theme.StatusSuccess
 
 @Composable
@@ -152,7 +153,13 @@ fun UserProfileScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        UserAvatar(displayName = user.displayName, isOnline = user.isOnline, size = 80.dp)
+                        val effectivelyOnline = PresenceFormatter.isEffectivelyOnline(user.isOnline, user.lastSeen)
+                        UserAvatar(
+                            displayName = user.displayName,
+                            avatarUrl = user.avatarUrl,
+                            isOnline = effectivelyOnline,
+                            size = 80.dp
+                        )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(user.displayName, style = MaterialTheme.typography.headlineSmall)
                             if (user.isVerified) {
@@ -163,9 +170,13 @@ fun UserProfileScreen(
                         Text("@${user.username}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(
-                                text = if (user.isOnline) "Online now" else "Offline",
+                                text = PresenceFormatter.formatLastSeen(
+                                    isOnline = user.isOnline,
+                                    lastSeenIso = user.lastSeen,
+                                    onlineLabel = "Online now"
+                                ),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (user.isOnline) StatusSuccess else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (effectivelyOnline) StatusSuccess else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             if (!user.country.isNullOrBlank()) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {

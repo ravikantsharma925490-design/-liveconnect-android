@@ -115,4 +115,10 @@ class CallsAndNotificationsApiClient(
             .put("vibration", vibration)
             .put("pushAlerts", pushAlerts)
     )
+
+    suspend fun sendPresenceHeartbeat(): Boolean =
+        post("/api/presence/heartbeat", JSONObject().put("isOnline", true)) != null
+
+    suspend fun sendPresenceOffline(): Boolean =
+        post("/api/presence/offline", JSONObject().put("isOnline", false)) != null
 }

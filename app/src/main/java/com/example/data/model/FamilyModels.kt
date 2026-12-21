@@ -79,6 +79,7 @@ data class FamilySummary(
     val lastMessageSenderName: String = "",
     val lastMessageAt: String = "",
     val unreadCount: Int = 0,
+    val pendingRequestCount: Int = 0,
     val myRole: String = "member", // owner | admin | member
     val myStatus: String = "active", // active | pending | removed | left
     val myRelationTag: String? = null,

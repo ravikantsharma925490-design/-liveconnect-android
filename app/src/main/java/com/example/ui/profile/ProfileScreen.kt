@@ -63,6 +63,7 @@ import com.example.data.model.UserAccount
 import com.example.data.model.UserProfile
 import com.example.i18n.CountryCatalog
 import com.example.i18n.t
+import com.example.social.PresenceFormatter
 import com.example.ui.auth.CountryPickerModal
 import com.example.ui.social.UserAvatar
 import com.example.ui.social.VerifiedBadge
@@ -108,10 +109,11 @@ fun ProfileTabContent(
             ) {
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        val effectivelyOnline = PresenceFormatter.isEffectivelyOnline(profile.isOnline, profile.lastSeen)
                         UserAvatar(
                             displayName = profile.displayName,
                             avatarUrl = profile.avatarUrl,
-                            isOnline = profile.isOnline,
+                            isOnline = effectivelyOnline,
                             size = 72.dp
                         )
                         Spacer(Modifier.width(14.dp))
@@ -133,9 +135,13 @@ fun ProfileTabContent(
                                 color = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = if (profile.isOnline) "Online now" else "Last seen ${profile.lastSeen.take(10)}",
+                                text = PresenceFormatter.formatLastSeen(
+                                    isOnline = profile.isOnline,
+                                    lastSeenIso = profile.lastSeen,
+                                    onlineLabel = "Online now"
+                                ),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (profile.isOnline) StatusSuccess else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (effectivelyOnline) StatusSuccess else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }

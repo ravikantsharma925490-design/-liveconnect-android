@@ -364,6 +364,28 @@ fun LiveConnectShell(
                         modifier = Modifier.width(36.dp).padding(vertical = 8.dp)
                     )
                     IconButton(
+                        onClick = onOpenNotifications,
+                        modifier = Modifier.testTag("rail_notifications_button")
+                    ) {
+                        if (notificationsState.unreadCount > 0) {
+                            BadgedBox(badge = { Badge { Text("${notificationsState.unreadCount.coerceAtMost(99)}") } }) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Notifications,
+                                    contentDescription = t("nav.notifications", "Notifications"),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.Notifications,
+                                contentDescription = t("nav.notifications", "Notifications"),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                    IconButton(
                         onClick = onOpenOfficialChat,
                         modifier = Modifier.testTag("rail_official_chat_button")
                     ) {

@@ -64,6 +64,30 @@ class NotificationsRepository(
         list
     }
 
+    private suspend fun isBlockedPair(userA: String, userB: String): Boolean {
+        if (userA.isBlank() || userB.isBlank() || userA == "system" || userB == "system" || userA == userB) return false
+        val localBlocked = dbHelper.readableDatabase.rawQuery(
+            """SELECT 1 FROM blocked_users
+               WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)
+               LIMIT 1""",
+            arrayOf(userA, userB, userB, userA)
+        ).use { it.moveToFirst() }
+        if (localBlocked) return true
+
+        val fs = FirebaseClient.getFirestore(context)
+        if (fs != null && isFirebaseSignedIn()) {
+            val d1 = runCatching {
+                fs.collection(FirestoreCollections.BLOCKS).document("${userA}_$userB").get().await().exists()
+            }.getOrDefault(false)
+            if (d1) return true
+            val d2 = runCatching {
+                fs.collection(FirestoreCollections.BLOCKS).document("${userB}_$userA").get().await().exists()
+            }.getOrDefault(false)
+            if (d2) return true
+        }
+        return false
+    }
+
     suspend fun createNotification(
         userId: String,
         actorId: String,
@@ -72,10 +96,29 @@ class NotificationsRepository(
         message: String,
         referenceId: String? = null,
         actorDisplayName: String? = null,
-        actorUsername: String? = null
+        actorUsername: String? = null,
+        actorAvatarUrl: String? = null
     ): String = withContext(Dispatchers.IO) {
+        if (userId.isBlank() || isBlockedPair(userId, actorId)) return@withContext ""
         val id = CryptoUtils.generateId("ntf")
         val now = nowIso()
+
+        var resolvedDisplayName = actorDisplayName?.takeIf { it.isNotBlank() }
+        var resolvedUsername = actorUsername?.takeIf { it.isNotBlank() }
+        var resolvedAvatar = actorAvatarUrl?.takeIf { it.isNotBlank() }
+        if (actorId != "system" && (resolvedDisplayName == null || resolvedUsername == null || resolvedAvatar == null)) {
+            dbHelper.readableDatabase.rawQuery(
+                "SELECT display_name, username, avatar_url FROM profiles WHERE id = ? LIMIT 1",
+                arrayOf(actorId)
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    if (resolvedDisplayName == null) resolvedDisplayName = c.getString(0)?.takeIf { it.isNotBlank() }
+                    if (resolvedUsername == null) resolvedUsername = c.getString(1)?.takeIf { it.isNotBlank() }
+                    if (resolvedAvatar == null) resolvedAvatar = c.getString(2)?.takeIf { it.isNotBlank() }
+                }
+            }
+        }
+
         dbHelper.writableDatabase.execSQL(
             """INSERT OR REPLACE INTO notifications
                (id, user_id, actor_id, type, title, message, reference_id, is_read, created_at)
@@ -96,8 +139,15 @@ class NotificationsRepository(
                     "createdAt" to FieldValue.serverTimestamp()
                 )
                 if (!referenceId.isNullOrBlank()) payload["referenceId"] = referenceId.take(128)
-                if (!actorDisplayName.isNullOrBlank()) payload["actorDisplayName"] = actorDisplayName.take(80)
-                if (!actorUsername.isNullOrBlank()) payload["actorUsername"] = actorUsername.take(32)
+                val safeName = resolvedDisplayName?.take(80)
+                val safeUsername = resolvedUsername?.take(32)
+                val safeAvatar = resolvedAvatar?.takeIf { !it.startsWith("data:") && it.length <= 1024 }
+                // Match firestore.rules line 1056 for family_message_report with actorId == 'system'
+                if (!(type == NotificationType.FAMILY_MESSAGE_REPORT && actorId == "system")) {
+                    if (!safeName.isNullOrBlank()) payload["actorDisplayName"] = safeName
+                    if (!safeUsername.isNullOrBlank()) payload["actorUsername"] = safeUsername
+                    if (!safeAvatar.isNullOrBlank()) payload["actorAvatarUrl"] = safeAvatar
+                }
                 runCatching {
                     fs.collection(FirestoreCollections.USERS)
                         .document(userId)
@@ -110,6 +160,48 @@ class NotificationsRepository(
         }
         id
     }
+
+    suspend fun reconcileRemoteNotifications(userId: String, remoteItems: List<NotificationItem>): Unit =
+        withContext(Dispatchers.IO) {
+            val db = dbHelper.writableDatabase
+            val remoteIds = remoteItems.map { it.id }.toSet()
+            // Remove remote-synced Firestore notifications that were deleted remotely while keeping local-only security alerts
+            val existingRemoteIds = ArrayList<String>()
+            db.rawQuery(
+                "SELECT id, type FROM notifications WHERE user_id = ?",
+                arrayOf(userId)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val nid = c.getString(0)
+                    val type = NotificationType.fromWire(c.getString(1))
+                    if (type.allowedInFirestore && nid !in remoteIds) {
+                        existingRemoteIds.add(nid)
+                    }
+                }
+            }
+            for (staleId in existingRemoteIds) {
+                db.execSQL("DELETE FROM notifications WHERE id = ? AND user_id = ?", arrayOf(staleId, userId))
+            }
+            for (item in remoteItems) {
+                val ts = item.createdAt.ifBlank { nowIso() }
+                db.execSQL(
+                    """INSERT OR REPLACE INTO notifications
+                       (id, user_id, actor_id, type, title, message, reference_id, is_read, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    arrayOf<Any>(
+                        item.id,
+                        userId,
+                        item.actorId ?: "system",
+                        item.type.wire,
+                        item.title.take(160),
+                        item.message.take(1000),
+                        item.referenceId.orEmpty(),
+                        if (item.isRead) 1 else 0,
+                        ts
+                    )
+                )
+            }
+        }
 
     suspend fun markRead(userId: String, notificationId: String): Unit = withContext(Dispatchers.IO) {
         dbHelper.writableDatabase.execSQL(
@@ -135,6 +227,22 @@ class NotificationsRepository(
             "UPDATE notifications SET is_read = 1 WHERE user_id = ?",
             arrayOf(userId)
         )
+        val fs = FirebaseClient.getFirestore(context)
+        if (fs != null && isFirebaseSignedIn()) {
+            runCatching {
+                val col = fs.collection(FirestoreCollections.USERS)
+                    .document(userId)
+                    .collection(FirestoreCollections.USER_NOTIFICATIONS)
+                val unreadDocs = col.whereEqualTo("isRead", false).limit(200).get().await()
+                if (!unreadDocs.isEmpty) {
+                    val batch = fs.batch()
+                    for (doc in unreadDocs.documents) {
+                        batch.update(doc.reference, "isRead", true)
+                    }
+                    batch.commit().await()
+                }
+            }
+        }
         api.markAllNotificationsRead()
     }
 

@@ -108,6 +108,7 @@ import com.example.data.model.MessageDeliveryStatus
 import com.example.data.model.MuteDuration
 import com.example.data.model.QUICK_REACTIONS
 import com.example.data.model.TypingUser
+import com.example.social.PresenceFormatter
 import com.example.ui.social.UserAvatar
 import com.example.ui.social.VerifiedBadge
 import com.example.ui.theme.StatusSuccess
@@ -238,9 +239,11 @@ fun ChatWindowScreen(
                         .padding(vertical = 4.dp, horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val effectivelyOnline = !conversation.isGroup &&
+                        PresenceFormatter.isEffectivelyOnline(conversation.isOnline, conversation.lastSeen)
                     UserAvatar(
                         displayName = conversation.title,
-                        isOnline = if (conversation.isGroup) null else conversation.isOnline,
+                        isOnline = if (conversation.isGroup) null else effectivelyOnline,
                         size = 40.dp
                     )
                     Spacer(Modifier.width(10.dp))
@@ -261,8 +264,11 @@ fun ChatWindowScreen(
                         val statusText = when {
                             state.typingUsers.isNotEmpty() -> "typing..."
                             conversation.isGroup -> "${conversation.memberCount} members"
-                            conversation.isOnline -> "Online"
-                            conversation.lastSeen.isNotBlank() -> "Last seen ${formatConversationTime(conversation.lastSeen)}"
+                            effectivelyOnline -> "Online"
+                            conversation.lastSeen.isNotBlank() -> PresenceFormatter.formatLastSeen(
+                                isOnline = conversation.isOnline,
+                                lastSeenIso = conversation.lastSeen
+                            )
                             else -> "@${conversation.username}"
                         }
                         Text(
@@ -270,7 +276,7 @@ fun ChatWindowScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = when {
                                 state.typingUsers.isNotEmpty() -> MaterialTheme.colorScheme.primary
-                                conversation.isOnline -> StatusSuccess
+                                effectivelyOnline -> StatusSuccess
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },
                             maxLines = 1

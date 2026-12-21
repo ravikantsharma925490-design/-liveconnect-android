@@ -3,6 +3,7 @@ package com.example.ui.admin
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.AdminFirestoreSync
 import com.example.data.local.AdminModerationRepository
 import com.example.data.local.NotificationsRepository
 import com.example.data.model.AccountModerationStatus
@@ -21,7 +22,9 @@ import com.example.data.model.AuditLogItem
 import com.example.data.model.BannedIdentifierItem
 import com.example.data.model.BannedWordItem
 import com.example.data.model.OfficialMessageItem
+import com.example.data.model.OfficialSocialHandle
 import com.example.data.model.SupportTicketItem
+import com.example.data.model.defaultOfficialSocialHandles
 import com.example.ui.components.ToastTone
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -38,7 +41,12 @@ data class AdminUiState(
     val officialUnreadCount: Int = 0,
     val showOfficialChat: Boolean = false,
     val announcements: List<AnnouncementItem> = emptyList(),
+    val adminAnnouncements: List<AnnouncementItem> = emptyList(),
     val myTickets: List<SupportTicketItem> = emptyList(),
+    val showSupportTicketsModal: Boolean = false,
+    val selectedTicketId: String? = null,
+    val officialSocialHandles: List<OfficialSocialHandle> = defaultOfficialSocialHandles(),
+    val officialChatModeratorsEnabled: Boolean = false,
     // Admin access & lock
     val showAdminPanel: Boolean = false,
     val availableRole: AdminRole = AdminRole.NONE,
@@ -72,6 +80,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     private var tokenProvider: () -> String? = { null }
     private val notificationsRepo = NotificationsRepository(application) { tokenProvider() }
     val repo = AdminModerationRepository(application, notificationsRepo) { tokenProvider() }
+    private val fsSync = AdminFirestoreSync(application, repo, viewModelScope)
 
     private val _state = MutableStateFlow(AdminUiState())
     val state: StateFlow<AdminUiState> = _state.asStateFlow()
@@ -100,11 +109,67 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         activeUserId = userId
         if (userId == null) {
             idleWatchJob?.cancel()
+            fsSync.stopAll()
             _state.value = AdminUiState()
             return
         }
         if (changed) {
+            val (localHandles, modsEnabled) = repo.loadLocalOfficialConfig()
+            _state.update {
+                it.copy(
+                    officialSocialHandles = localHandles,
+                    officialChatModeratorsEnabled = modsEnabled
+                )
+            }
             refreshUserSide()
+            viewModelScope.launch {
+                val (hydratedHandles, hydratedMods) = repo.hydrateFromAppConfigAndRest()
+                _state.update {
+                    it.copy(
+                        officialSocialHandles = hydratedHandles,
+                        officialChatModeratorsEnabled = hydratedMods
+                    )
+                }
+                refreshUserSide()
+            }
+            fsSync.startUserListeners(
+                userId = userId,
+                onOfficialUpdated = {
+                    viewModelScope.launch {
+                        if (_state.value.showOfficialChat) {
+                            repo.markOfficialChatRead(userId)
+                        }
+                        val (offMsgs, unread) = repo.listOfficialMessagesForUser(userId)
+                        _state.update {
+                            it.copy(
+                                officialMessages = offMsgs,
+                                officialUnreadCount = if (it.showOfficialChat) 0 else unread
+                            )
+                        }
+                    }
+                },
+                onAnnouncementsUpdated = {
+                    viewModelScope.launch {
+                        val active = repo.listActiveAnnouncements(userId)
+                        val all = repo.listAllAnnouncements()
+                        _state.update { it.copy(announcements = active, adminAnnouncements = all) }
+                    }
+                },
+                onConfigUpdated = { handles, modsEnabled ->
+                    _state.update {
+                        it.copy(
+                            officialSocialHandles = handles,
+                            officialChatModeratorsEnabled = modsEnabled
+                        )
+                    }
+                },
+                onMyTicketsUpdated = {
+                    viewModelScope.launch {
+                        val list = repo.listTickets(userIdFilter = userId)
+                        _state.update { it.copy(myTickets = list) }
+                    }
+                }
+            )
             val role = repo.resolveAdminRole(userId)
             _state.update {
                 it.copy(
@@ -125,14 +190,16 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
             val mod = repo.getMyModerationStatus(uid)
             val (offMsgs, unread) = repo.listOfficialMessagesForUser(uid)
             val anns = repo.listActiveAnnouncements(uid)
+            val allAnns = repo.listAllAnnouncements()
             val tickets = repo.listTickets(userIdFilter = uid)
             val role = repo.resolveAdminRole(uid)
             _state.update {
                 it.copy(
                     myModeration = mod,
                     officialMessages = offMsgs,
-                    officialUnreadCount = unread,
+                    officialUnreadCount = if (it.showOfficialChat) 0 else unread,
                     announcements = anns,
+                    adminAnnouncements = allAnns,
                     myTickets = tickets,
                     availableRole = role,
                     hasPinSet = repo.hasPinConfigured(uid)
@@ -159,6 +226,23 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(showOfficialChat = false) }
     }
 
+    fun markOfficialChatRead() {
+        val uid = activeUserId ?: return
+        viewModelScope.launch {
+            repo.markOfficialChatRead(uid)
+            _state.update { it.copy(officialUnreadCount = 0) }
+        }
+    }
+
+    fun clearOfficialChatForMe() {
+        val uid = activeUserId ?: return
+        viewModelScope.launch {
+            repo.clearOfficialChatForMe(uid)
+            _state.update { it.copy(officialMessages = emptyList(), officialUnreadCount = 0) }
+            toast("Official chat cleared for you")
+        }
+    }
+
     fun deleteOfficialMessageForMe(messageId: String) {
         val uid = activeUserId ?: return
         viewModelScope.launch {
@@ -174,6 +258,40 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.dismissAnnouncement(uid, annId)
             _state.update { it.copy(announcements = it.announcements.filterNot { a -> a.id == annId }) }
+        }
+    }
+
+    fun openSupportTicketsModal(ticketId: String? = null) {
+        _state.update { it.copy(showSupportTicketsModal = true, selectedTicketId = ticketId) }
+        if (ticketId != null) {
+            selectSupportTicket(ticketId)
+        } else {
+            refreshUserSide()
+        }
+    }
+
+    fun closeSupportTicketsModal() {
+        fsSync.stopTicketReplies()
+        _state.update { it.copy(showSupportTicketsModal = false, selectedTicketId = null) }
+    }
+
+    fun selectSupportTicket(ticketId: String?) {
+        val uid = activeUserId ?: return
+        _state.update { it.copy(selectedTicketId = ticketId) }
+        if (ticketId == null) {
+            fsSync.stopTicketReplies()
+            return
+        }
+        viewModelScope.launch {
+            repo.refreshTicketRepliesFromFirestore(ticketId)
+            val updated = repo.listTickets(userIdFilter = uid)
+            _state.update { it.copy(myTickets = updated) }
+        }
+        fsSync.watchTicketReplies(ticketId) {
+            viewModelScope.launch {
+                val updated = repo.listTickets(userIdFilter = uid)
+                _state.update { it.copy(myTickets = updated) }
+            }
         }
     }
 
@@ -292,6 +410,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         val uid = activeUserId ?: return
         val token = _state.value.adminToken
         idleWatchJob?.cancel()
+        fsSync.stopStaffTickets()
         viewModelScope.launch {
             repo.logoutAdminSession(token, uid)
             _state.update {
@@ -313,6 +432,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                 val token = _state.value.adminToken ?: break
                 val valid = repo.requireAndRefreshAdminSession(token)
                 if (valid == null) {
+                    fsSync.stopStaffTickets()
                     _state.update { it.copy(adminToken = null, activeRole = AdminRole.NONE, pinError = "Signed out after 15 minutes of inactivity.") }
                     toast("Admin session timed out", ToastTone.Warning)
                     break
@@ -338,6 +458,12 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                 AdminTab.FAMILIES -> repo.listAdminFamilies(token).onSuccess { f -> _state.update { it.copy(families = f) } }
                 AdminTab.BAN_APPEALS -> repo.listAppeals(token).onSuccess { a -> _state.update { it.copy(appeals = a) } }
                 AdminTab.SUPPORT_TICKETS -> {
+                    fsSync.startStaffTicketsListener {
+                        viewModelScope.launch {
+                            runCatching { repo.listTickets(userIdFilter = null, adminToken = token) }
+                                .onSuccess { t -> _state.update { it.copy(tickets = t) } }
+                        }
+                    }
                     runCatching { repo.listTickets(userIdFilter = null, adminToken = token) }
                         .onSuccess { t -> _state.update { it.copy(tickets = t) } }
                 }
@@ -345,7 +471,8 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                 AdminTab.OFFICIAL_CHAT -> {
                     val uid = activeUserId ?: return@launch
                     val (msgs, _) = repo.listOfficialMessagesForUser(uid)
-                    _state.update { it.copy(adminOfficialMessages = msgs) }
+                    val anns = repo.listAllAnnouncements()
+                    _state.update { it.copy(adminOfficialMessages = msgs, adminAnnouncements = anns) }
                 }
                 AdminTab.BANNED_WORDS -> {
                     repo.listBannedWords(token).onSuccess { bw -> _state.update { it.copy(bannedWords = bw) } }
@@ -536,7 +663,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         val token = _state.value.adminToken ?: return
         val adminId = activeUserId ?: return
         viewModelScope.launch {
-            repo.sendOfficialMessage(token, adminId, _state.value.activeRole, text, imageUrl)
+            repo.sendOfficialMessage(token, adminId, _state.value.activeRole, text, imageUrl, activeEmail)
                 .onSuccess {
                     toast("Official message broadcast to all users", ToastTone.Success)
                     loadActiveTabData(AdminTab.OFFICIAL_CHAT)
@@ -569,6 +696,35 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                     loadActiveTabData(AdminTab.OFFICIAL_CHAT)
                     refreshUserSide()
                 }
+        }
+    }
+
+    fun createAnnouncement(title: String, message: String, onDone: () -> Unit = {}) {
+        val token = _state.value.adminToken ?: return
+        val adminId = activeUserId ?: return
+        viewModelScope.launch {
+            repo.createAnnouncement(token, adminId, activeEmail, title, message)
+                .onSuccess {
+                    toast("Global announcement published", ToastTone.Success)
+                    loadActiveTabData(AdminTab.OFFICIAL_CHAT)
+                    refreshUserSide()
+                    onDone()
+                }
+                .onFailure { toast(it.message ?: "Announcement failed", ToastTone.Error) }
+        }
+    }
+
+    fun deleteAnnouncement(id: String) {
+        val token = _state.value.adminToken ?: return
+        val adminId = activeUserId ?: return
+        viewModelScope.launch {
+            repo.deleteAnnouncement(token, adminId, id)
+                .onSuccess {
+                    toast("Announcement removed", ToastTone.Info)
+                    loadActiveTabData(AdminTab.OFFICIAL_CHAT)
+                    refreshUserSide()
+                }
+                .onFailure { toast(it.message ?: "Failed", ToastTone.Error) }
         }
     }
 
@@ -625,8 +781,28 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveOfficialConfig(moderatorsEnabled: Boolean, handles: List<OfficialSocialHandle>) {
+        val token = _state.value.adminToken ?: return
+        val adminId = activeUserId ?: return
+        viewModelScope.launch {
+            repo.updateOfficialConfig(token, adminId, moderatorsEnabled, handles)
+                .onSuccess {
+                    _state.update {
+                        it.copy(
+                            officialChatModeratorsEnabled = moderatorsEnabled,
+                            officialSocialHandles = handles
+                        )
+                    }
+                    toast("Official settings & social handles saved", ToastTone.Success)
+                    loadActiveTabData(AdminTab.SETTINGS_PIN)
+                }
+                .onFailure { toast(it.message ?: "Save failed", ToastTone.Error) }
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         idleWatchJob?.cancel()
+        fsSync.stopAll()
     }
 }

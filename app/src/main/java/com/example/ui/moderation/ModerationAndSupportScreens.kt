@@ -34,10 +34,13 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.SupportAgent
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -214,9 +217,12 @@ fun AnnouncementBanner(
 fun OfficialChatWindow(
     messages: List<OfficialMessageItem>,
     onBack: () -> Unit,
-    onDeleteForMe: (String) -> Unit
+    onDeleteForMe: (String) -> Unit,
+    onClearForMe: () -> Unit = {},
+    onMarkAsRead: () -> Unit = {}
 ) {
     BackHandler { onBack() }
+    var menuExpanded by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -245,6 +251,30 @@ fun OfficialChatWindow(
                             VerifiedBadge(size = 16.dp)
                         }
                         Text("Official announcements · Read-only", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Box {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.testTag("official_chat_menu_button")
+                        ) {
+                            Icon(Icons.Outlined.MoreVert, contentDescription = "Official chat options")
+                        }
+                        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Mark as read") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onMarkAsRead()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Clear chat for me", color = StatusError) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onClearForMe()
+                                }
+                            )
+                        }
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

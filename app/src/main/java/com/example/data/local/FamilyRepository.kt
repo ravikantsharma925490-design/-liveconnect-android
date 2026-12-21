@@ -103,6 +103,13 @@ class FamilyRepository(
                         arrayOf(famId, userId)
                     ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
                 }
+                val myRole = c.getString(16) ?: "member"
+                val pendingReqCount = if (myRole == "owner" || myRole == "admin") {
+                    db.rawQuery(
+                        "SELECT COUNT(*) FROM family_requests WHERE family_id = ? AND status = 'pending'",
+                        arrayOf(famId)
+                    ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+                } else 0
                 val (isSusp, suspReason) = suspendedState(famId)
                 result.add(
                     FamilySummary(
@@ -122,12 +129,13 @@ class FamilyRepository(
                         lastMessageAt = c.getString(13).orEmpty(),
                         createdAt = c.getString(14).orEmpty(),
                         updatedAt = c.getString(15).orEmpty(),
-                        myRole = c.getString(16) ?: "member",
+                        myRole = myRole,
                         myStatus = c.getString(17) ?: "active",
                         myRelationTag = c.getString(18)?.takeIf { it.isNotBlank() },
                         isMutedAlways = c.getInt(19) == 1,
                         mutedUntil = c.getString(20)?.takeIf { it.isNotBlank() },
                         unreadCount = unread,
+                        pendingRequestCount = pendingReqCount,
                         isSuspended = isSusp,
                         suspendedReason = suspReason
                     )
@@ -206,8 +214,28 @@ class FamilyRepository(
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                    if (!photoUrl.isNullOrBlank()) famDoc["photoUrl"] = photoUrl
+                    if (!photoUrl.isNullOrBlank() && !photoUrl.startsWith("data:")) {
+                        famDoc["photoUrl"] = photoUrl.take(1024)
+                    }
                     fs.collection(FirestoreCollections.FAMILIES).document(famId).set(famDoc).await()
+                    // Required by firestore.rules: isFamilyMember / isFamilyAdminOrOwner / isFamilyOwner read members/{uid}
+                    val ownerMemberDoc = hashMapOf<String, Any>(
+                        "userId" to creatorId,
+                        "familyId" to famId,
+                        "role" to "owner",
+                        "status" to "active",
+                        "relationTag" to creatorRelationTag.take(40),
+                        "displayName" to creatorName.take(80),
+                        "displayNameLower" to creatorName.trim().lowercase().take(80),
+                        "username" to creatorUsername.take(32),
+                        "joinedAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    if (!creatorAvatar.isNullOrBlank() && !creatorAvatar.startsWith("data:")) {
+                        ownerMemberDoc["avatarUrl"] = creatorAvatar.take(1024)
+                    }
+                    fs.collection(FirestoreCollections.FAMILIES).document(famId)
+                        .collection("members").document(creatorId).set(ownerMemberDoc).await()
                     fs.collection(FirestoreCollections.FAMILY_INVITE_LINKS).document(inviteCode).set(
                         mapOf(
                             "code" to inviteCode,
@@ -253,27 +281,43 @@ class FamilyRepository(
         actorId: String,
         newName: String? = null,
         joinApprovalRequired: Boolean? = null,
-        onlyAdminsCanSend: Boolean? = null
+        onlyAdminsCanSend: Boolean? = null,
+        newPhotoUrl: String? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             requireAdminOrOwner(familyId, actorId)
             val db = dbHelper.writableDatabase
             val now = nowIso()
+            val fsUpdates = hashMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
             newName?.trim()?.let { clean ->
                 require(clean.length in 2..80) { "Family name must be 2–80 characters." }
                 require(bannedWords.inspect(clean) !is BannedWordsCheck.CheckResult.Blocked) {
                     "Family name contains a restricted word."
                 }
                 db.execSQL("UPDATE families SET name = ?, updated_at = ? WHERE id = ?", arrayOf(clean, now, familyId))
+                fsUpdates["name"] = clean
+            }
+            newPhotoUrl?.let { url ->
+                db.execSQL("UPDATE families SET photo_url = ?, updated_at = ? WHERE id = ?", arrayOf(url, now, familyId))
+                if (!url.startsWith("data:")) fsUpdates["photoUrl"] = url.take(1024)
             }
             joinApprovalRequired?.let { v ->
                 db.execSQL("UPDATE families SET join_approval_required = ?, updated_at = ? WHERE id = ?", arrayOf<Any>(if (v) 1 else 0, now, familyId))
+                fsUpdates["joinApprovalRequired"] = v
             }
             onlyAdminsCanSend?.let { v ->
                 db.execSQL("UPDATE families SET only_admins_can_send = ?, updated_at = ? WHERE id = ?", arrayOf<Any>(if (v) 1 else 0, now, familyId))
+                fsUpdates["onlyAdminsCanSend"] = v
+            }
+            val fs = FirebaseClient.getFirestore(context)
+            if (fs != null && isFirebaseSignedIn() && fsUpdates.size > 1) {
+                runCatching {
+                    fs.collection(FirestoreCollections.FAMILIES).document(familyId).update(fsUpdates).await()
+                }
             }
             api.updateFamily(familyId, JSONObject().apply {
                 newName?.let { put("name", it.trim()) }
+                newPhotoUrl?.let { put("photoUrl", it) }
                 joinApprovalRequired?.let { put("joinApprovalRequired", it) }
                 onlyAdminsCanSend?.let { put("onlyAdminsCanSend", it) }
             })
@@ -350,6 +394,20 @@ class FamilyRepository(
                        ON CONFLICT(user_id, day_key) DO UPDATE SET invite_count = invite_count + ?""",
                     arrayOf<Any>(inviterId, dayKey(), sent, sent)
                 )
+                val newTotal = db.rawQuery(
+                    "SELECT invite_count FROM family_invite_daily_limits WHERE user_id = ? AND day_key = ?",
+                    arrayOf(inviterId, dayKey())
+                ).use { if (it.moveToFirst()) it.getInt(0) else sent }
+                    .coerceAtMost(FamilyConstants.FAMILY_MAX_DAILY_INVITES)
+                val fs = FirebaseClient.getFirestore(context)
+                if (fs != null && isFirebaseSignedIn()) {
+                    runCatching {
+                        fs.collection(FirestoreCollections.USERS).document(inviterId)
+                            .collection("family_daily_invites").document(dayKey())
+                            .set(mapOf("count" to newTotal, "updatedAt" to FieldValue.serverTimestamp()))
+                            .await()
+                    }
+                }
                 api.inviteMembers(familyId, cleanIds)
             }
             sent
@@ -738,12 +796,25 @@ class FamilyRepository(
                     )
                 }
             }
+            val oldCode = db.rawQuery("SELECT invite_code FROM families WHERE id = ?", arrayOf(familyId))
+                .use { if (it.moveToFirst()) it.getString(0) else null }
             db.execSQL("DELETE FROM family_message_reads WHERE family_id = ?", arrayOf(familyId))
             db.execSQL("DELETE FROM family_messages WHERE family_id = ?", arrayOf(familyId))
             db.execSQL("DELETE FROM family_requests WHERE family_id = ?", arrayOf(familyId))
             db.execSQL("DELETE FROM family_invites WHERE family_id = ?", arrayOf(familyId))
             db.execSQL("DELETE FROM family_members WHERE family_id = ?", arrayOf(familyId))
             db.execSQL("DELETE FROM families WHERE id = ?", arrayOf(familyId))
+            val fs = FirebaseClient.getFirestore(context)
+            if (fs != null && isFirebaseSignedIn()) {
+                runCatching {
+                    if (!oldCode.isNullOrBlank()) {
+                        fs.collection(FirestoreCollections.FAMILY_INVITE_LINKS).document(oldCode).delete().await()
+                    }
+                    fs.collection(FirestoreCollections.USERS).document(ownerId)
+                        .collection(FirestoreCollections.USER_FAMILY_MEMBERSHIPS).document(familyId).delete().await()
+                    fs.collection(FirestoreCollections.FAMILIES).document(familyId).delete().await()
+                }
+            }
             api.deleteFamily(familyId)
             Unit
         }
@@ -759,14 +830,50 @@ class FamilyRepository(
         api.muteFamily(familyId, seconds)
     }
 
+    suspend fun clearChatForMe(familyId: String, userId: String): Unit = withContext(Dispatchers.IO) {
+        val now = nowIso()
+        dbHelper.writableDatabase.execSQL(
+            "UPDATE family_members SET cleared_at = ?, last_read_at = ?, updated_at = ? WHERE family_id = ? AND user_id = ?",
+            arrayOf(now, now, now, familyId, userId)
+        )
+    }
+
     suspend fun resetInviteLink(familyId: String, actorId: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             requireAdminOrOwner(familyId, actorId)
+            val db = dbHelper.writableDatabase
+            val oldCode = db.rawQuery("SELECT invite_code FROM families WHERE id = ?", arrayOf(familyId))
+                .use { if (it.moveToFirst()) it.getString(0) else null }
+            val famName = familyName(familyId)
             val newCode = generateInviteCode()
-            dbHelper.writableDatabase.execSQL(
+            db.execSQL(
                 "UPDATE families SET invite_code = ?, invite_link_enabled = 1, updated_at = ? WHERE id = ?",
                 arrayOf(newCode, nowIso(), familyId)
             )
+            val fs = FirebaseClient.getFirestore(context)
+            if (fs != null && isFirebaseSignedIn()) {
+                runCatching {
+                    fs.collection(FirestoreCollections.FAMILIES).document(familyId).update(
+                        mapOf(
+                            "inviteCode" to newCode,
+                            "inviteLinkEnabled" to true,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                    fs.collection(FirestoreCollections.FAMILY_INVITE_LINKS).document(newCode).set(
+                        mapOf(
+                            "code" to newCode,
+                            "familyId" to familyId,
+                            "familyName" to famName.take(80),
+                            "enabled" to true,
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                    if (!oldCode.isNullOrBlank() && oldCode != newCode) {
+                        fs.collection(FirestoreCollections.FAMILY_INVITE_LINKS).document(oldCode).delete().await()
+                    }
+                }
+            }
             api.resetInviteLink(familyId)
             newCode
         }
@@ -780,6 +887,17 @@ class FamilyRepository(
                     "UPDATE families SET invite_link_enabled = ?, updated_at = ? WHERE id = ?",
                     arrayOf<Any>(if (enabled) 1 else 0, nowIso(), familyId)
                 )
+                val fs = FirebaseClient.getFirestore(context)
+                if (fs != null && isFirebaseSignedIn()) {
+                    runCatching {
+                        fs.collection(FirestoreCollections.FAMILIES).document(familyId).update(
+                            mapOf(
+                                "inviteLinkEnabled" to enabled,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                    }
+                }
                 api.setInviteLinkEnabled(familyId, enabled)
                 Unit
             }
@@ -792,11 +910,22 @@ class FamilyRepository(
     suspend fun loadMessagesPage(
         familyId: String,
         beforeIso: String? = null,
-        limit: Int = FamilyConstants.FAMILY_MESSAGES_PAGE_SIZE
+        limit: Int = FamilyConstants.FAMILY_MESSAGES_PAGE_SIZE,
+        viewerUserId: String? = null
     ): List<FamilyMessage> = withContext(Dispatchers.IO) {
         val db = dbHelper.readableDatabase
         val where = StringBuilder("WHERE fm.family_id = ?")
         val args = ArrayList<String>().apply { add(familyId) }
+        if (!viewerUserId.isNullOrBlank()) {
+            val clearedAt = db.rawQuery(
+                "SELECT cleared_at FROM family_members WHERE family_id = ? AND user_id = ?",
+                arrayOf(familyId, viewerUserId)
+            ).use { if (it.moveToFirst()) it.getString(0) else null }
+            if (!clearedAt.isNullOrBlank()) {
+                where.append(" AND fm.created_at > ?")
+                args.add(clearedAt)
+            }
+        }
         if (!beforeIso.isNullOrBlank()) {
             where.append(" AND fm.created_at < ?")
             args.add(beforeIso)
@@ -995,6 +1124,47 @@ class FamilyRepository(
                 )
             }
 
+            val fs = FirebaseClient.getFirestore(context)
+            if (fs != null && isFirebaseSignedIn()) {
+                runCatching {
+                    val msgDoc = hashMapOf<String, Any>(
+                        "id" to msgId,
+                        "familyId" to familyId,
+                        "senderId" to senderId,
+                        "senderName" to senderName.take(80),
+                        "senderUsername" to senderUsername.take(32),
+                        "senderRole" to myRole,
+                        "type" to type,
+                        "content" to content.trim().take(8000),
+                        "mentions" to mentions,
+                        "reactions" to emptyMap<String, List<String>>(),
+                        "isPinned" to false,
+                        "isDeleted" to false,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    if (!senderAvatar.isNullOrBlank() && !senderAvatar.startsWith("data:")) {
+                        msgDoc["senderAvatar"] = senderAvatar.take(1024)
+                    }
+                    if (!relationTag.isNullOrBlank()) msgDoc["senderRelationTag"] = relationTag.take(40)
+                    if (!mediaUrl.isNullOrBlank() && !mediaUrl.startsWith("data:")) msgDoc["mediaUrl"] = mediaUrl.take(1024)
+                    if (!mediaType.isNullOrBlank()) msgDoc["mediaType"] = mediaType.take(64)
+                    replyTo?.id?.let { msgDoc["replyToMessageId"] = it }
+                    fs.collection(FirestoreCollections.FAMILIES).document(familyId)
+                        .collection("messages").document(msgId).set(msgDoc).await()
+                    fs.collection(FirestoreCollections.FAMILIES).document(familyId).update(
+                        mapOf(
+                            "lastMessageId" to msgId,
+                            "lastMessageText" to preview,
+                            "lastMessageSenderId" to senderId,
+                            "lastMessageSenderName" to senderName.take(80),
+                            "lastMessageAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
+            }
+
             api.sendMessage(
                 familyId,
                 JSONObject()
@@ -1100,6 +1270,20 @@ class FamilyRepository(
                 "UPDATE family_members SET last_read_at = ? WHERE family_id = ? AND user_id = ?",
                 arrayOf(now, familyId, userId)
             )
+            val fs = FirebaseClient.getFirestore(context)
+            if (fs != null && isFirebaseSignedIn()) {
+                runCatching {
+                    fs.collection(FirestoreCollections.FAMILIES).document(familyId)
+                        .collection("reads").document(userId).set(
+                            mapOf(
+                                "userId" to userId,
+                                "displayName" to displayName.take(80),
+                                "messageId" to messageId,
+                                "readAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                }
+            }
             api.markRead(familyId, messageId)
         }
 
@@ -1167,11 +1351,18 @@ class FamilyRepository(
         isTyping: Boolean
     ): Unit = withContext(Dispatchers.IO) {
         val db = dbHelper.writableDatabase
+        val fs = FirebaseClient.getFirestore(context)
         if (!isTyping) {
             db.execSQL(
                 "DELETE FROM family_typing_status WHERE family_id = ? AND user_id = ?",
                 arrayOf(familyId, userId)
             )
+            if (fs != null && isFirebaseSignedIn()) {
+                runCatching {
+                    fs.collection(FirestoreCollections.FAMILIES).document(familyId)
+                        .collection("typing").document(userId).delete().await()
+                }
+            }
             return@withContext
         }
         val count = db.rawQuery(
@@ -1183,6 +1374,124 @@ class FamilyRepository(
             """INSERT OR REPLACE INTO family_typing_status (family_id, user_id, display_name, updated_at)
                VALUES (?, ?, ?, ?)""",
             arrayOf(familyId, userId, displayName, nowIso())
+        )
+        if (fs != null && isFirebaseSignedIn()) {
+            runCatching {
+                fs.collection(FirestoreCollections.FAMILIES).document(familyId)
+                    .collection("typing").document(userId).set(
+                        mapOf(
+                            "userId" to userId,
+                            "displayName" to displayName.take(80),
+                            "expiresAt" to (System.currentTimeMillis() + 8_000L),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+            }
+        }
+    }
+
+    suspend fun upsertMessageFromRemote(
+        familyId: String,
+        msgId: String,
+        senderId: String,
+        senderName: String,
+        senderUsername: String,
+        senderAvatar: String?,
+        senderRole: String,
+        senderRelationTag: String?,
+        type: String,
+        content: String,
+        mediaUrl: String?,
+        mediaType: String?,
+        replyToMessageId: String?,
+        mentions: List<String>,
+        reactions: Map<String, List<String>>,
+        isPinned: Boolean,
+        isDeleted: Boolean,
+        createdAtIso: String
+    ) = withContext(Dispatchers.IO) {
+        val reactionsObj = JSONObject()
+        reactions.forEach { (k, v) -> reactionsObj.put(k, JSONArray(v)) }
+        dbHelper.writableDatabase.execSQL(
+            """INSERT OR REPLACE INTO family_messages
+               (id, family_id, sender_id, sender_name, sender_username, sender_avatar, sender_role,
+                sender_relation_tag, type, content, media_url, media_type, reply_to_message_id, reply_to_json,
+                mentions_json, reactions_json, is_pinned, is_deleted, safe_checkin_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?, ?)""",
+            arrayOf<Any>(
+                msgId, familyId, senderId, senderName, senderUsername, senderAvatar.orEmpty(),
+                senderRole, senderRelationTag.orEmpty(), type, content,
+                mediaUrl.orEmpty(), mediaType.orEmpty(), replyToMessageId.orEmpty(),
+                JSONArray(mentions).toString(), reactionsObj.toString(),
+                if (isPinned) 1 else 0, if (isDeleted) 1 else 0, createdAtIso, nowIso()
+            )
+        )
+    }
+
+    suspend fun upsertFamilyMetaFromRemote(
+        familyId: String,
+        name: String?,
+        photoUrl: String?,
+        memberCount: Int?,
+        joinApprovalRequired: Boolean?,
+        onlyAdminsCanSend: Boolean?,
+        inviteCode: String?,
+        inviteLinkEnabled: Boolean?,
+        lastMessageText: String?,
+        lastMessageSenderName: String?
+    ) = withContext(Dispatchers.IO) {
+        val db = dbHelper.writableDatabase
+        val now = nowIso()
+        name?.let { db.execSQL("UPDATE families SET name = ?, updated_at = ? WHERE id = ?", arrayOf(it, now, familyId)) }
+        photoUrl?.let { db.execSQL("UPDATE families SET photo_url = ?, updated_at = ? WHERE id = ?", arrayOf(it, now, familyId)) }
+        memberCount?.let { db.execSQL("UPDATE families SET member_count = ?, updated_at = ? WHERE id = ?", arrayOf<Any>(it, now, familyId)) }
+        joinApprovalRequired?.let { db.execSQL("UPDATE families SET join_approval_required = ?, updated_at = ? WHERE id = ?", arrayOf<Any>(if (it) 1 else 0, now, familyId)) }
+        onlyAdminsCanSend?.let { db.execSQL("UPDATE families SET only_admins_can_send = ?, updated_at = ? WHERE id = ?", arrayOf<Any>(if (it) 1 else 0, now, familyId)) }
+        inviteCode?.let { db.execSQL("UPDATE families SET invite_code = ?, updated_at = ? WHERE id = ?", arrayOf(it, now, familyId)) }
+        inviteLinkEnabled?.let { db.execSQL("UPDATE families SET invite_link_enabled = ?, updated_at = ? WHERE id = ?", arrayOf<Any>(if (it) 1 else 0, now, familyId)) }
+        lastMessageText?.let { db.execSQL("UPDATE families SET last_message_text = ?, updated_at = ? WHERE id = ?", arrayOf(it, now, familyId)) }
+        lastMessageSenderName?.let { db.execSQL("UPDATE families SET last_message_sender_name = ?, updated_at = ? WHERE id = ?", arrayOf(it, now, familyId)) }
+    }
+
+    suspend fun upsertReadFromRemote(familyId: String, userId: String, displayName: String, messageId: String) =
+        withContext(Dispatchers.IO) {
+            dbHelper.writableDatabase.execSQL(
+                "INSERT OR REPLACE INTO family_message_reads (message_id, family_id, user_id, display_name, read_at) VALUES (?, ?, ?, ?, ?)",
+                arrayOf(messageId, familyId, userId, displayName, nowIso())
+            )
+        }
+
+    suspend fun upsertRequestFromRemote(
+        familyId: String,
+        userId: String,
+        displayName: String,
+        username: String,
+        avatarUrl: String?,
+        status: String
+    ) = withContext(Dispatchers.IO) {
+        dbHelper.writableDatabase.execSQL(
+            """INSERT OR REPLACE INTO family_requests
+               (family_id, user_id, display_name, username, avatar_url, status, invite_code, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, '', ?)""",
+            arrayOf<Any>(familyId, userId, displayName, username, avatarUrl.orEmpty(), status, nowIso())
+        )
+    }
+
+    suspend fun upsertInviteFromRemote(
+        inviteId: String,
+        familyId: String,
+        familyName: String,
+        familyPhotoUrl: String?,
+        inviterId: String,
+        inviterName: String,
+        inviteeId: String,
+        status: String
+    ) = withContext(Dispatchers.IO) {
+        dbHelper.writableDatabase.execSQL(
+            """INSERT OR REPLACE INTO family_invites
+               (id, family_id, family_name, family_photo_url, inviter_id, inviter_name, invitee_id, status, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            arrayOf<Any>(inviteId, familyId, familyName, familyPhotoUrl.orEmpty(), inviterId, inviterName, inviteeId, status, nowIso())
         )
     }
 

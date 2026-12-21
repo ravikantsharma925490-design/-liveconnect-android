@@ -61,7 +61,17 @@ data class DeviceSessionItem(
     val platform: String,
     val lastActiveAt: String,
     val createdAt: String,
-    val isCurrent: Boolean
+    val isCurrent: Boolean,
+    val locationLabel: String = ""
+)
+
+@Immutable
+data class StepUpEmailDispatch(
+    val challengeId: String,
+    val mode: String, // "otp" | "link"
+    val email: String,
+    val dailyCountUsed: Int = 0,
+    val dailyLimit: Int = 250
 )
 
 @Immutable

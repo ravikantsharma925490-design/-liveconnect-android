@@ -10,6 +10,9 @@ import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * Google AdMob interstitial configuration & service.
@@ -37,48 +40,60 @@ object AdMobConfig {
 }
 
 class AdMobService {
+    @Volatile
     private var initialized = false
     private var interstitialAd: InterstitialAd? = null
     private val shownCallIds = HashSet<String>()
     private val countedCallIds = HashSet<String>()
     private var eligibleCallsCompleted = 0
+    @Volatile
     private var isLoading = false
 
     fun initialize(context: Context) {
         if (initialized || !AdMobConfig.adsEnabled) return
-        initialized = true
-        runCatching {
-            MobileAds.initialize(context.applicationContext) {
-                preloadInterstitial(context.applicationContext)
+        val appContext = context.applicationContext
+        synchronized(this) {
+            if (initialized) return
+            initialized = true
+        }
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            runCatching {
+                MobileAds.initialize(appContext) {
+                    preloadInterstitial(appContext)
+                }
+            }.onFailure {
+                initialized = false
+                Log.w("AdMobService", "AdMob init skipped: ${it.message}")
             }
-        }.onFailure {
-            Log.w("AdMobService", "AdMob init skipped: ${it.message}")
         }
     }
 
     fun preloadInterstitial(context: Context) {
         if (!AdMobConfig.adsEnabled || isLoading || interstitialAd != null) return
         isLoading = true
-        runCatching {
-            InterstitialAd.load(
-                context.applicationContext,
-                AdMobConfig.activeInterstitialUnitId(),
-                AdRequest.Builder().build(),
-                object : InterstitialAdLoadCallback() {
-                    override fun onAdLoaded(ad: InterstitialAd) {
-                        interstitialAd = ad
-                        isLoading = false
-                    }
+        val appContext = context.applicationContext
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching {
+                InterstitialAd.load(
+                    appContext,
+                    AdMobConfig.activeInterstitialUnitId(),
+                    AdRequest.Builder().build(),
+                    object : InterstitialAdLoadCallback() {
+                        override fun onAdLoaded(ad: InterstitialAd) {
+                            interstitialAd = ad
+                            isLoading = false
+                        }
 
-                    override fun onAdFailedToLoad(error: LoadAdError) {
-                        interstitialAd = null
-                        isLoading = false
-                        Log.d("AdMobService", "Interstitial load failed safely: ${error.message}")
+                        override fun onAdFailedToLoad(error: LoadAdError) {
+                            interstitialAd = null
+                            isLoading = false
+                            Log.d("AdMobService", "Interstitial load failed safely: ${error.message}")
+                        }
                     }
-                }
-            )
-        }.onFailure {
-            isLoading = false
+                )
+            }.onFailure {
+                isLoading = false
+            }
         }
     }
 
@@ -95,6 +110,9 @@ class AdMobService {
         if (!AdMobConfig.adsEnabled || callId in shownCallIds) {
             onComplete()
             return
+        }
+        if (!initialized) {
+            initialize(activity.applicationContext)
         }
         if (durationSec < AdMobConfig.adsMinCallDurationSeconds) {
             onComplete()

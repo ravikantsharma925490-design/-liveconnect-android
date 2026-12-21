@@ -340,6 +340,25 @@ private fun FamilyListRow(
                         modifier = Modifier.weight(1f)
                     )
                     Spacer(Modifier.width(8.dp))
+                    if (family.isAdminOrOwner && family.pendingRequestCount > 0 && !family.isPending) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(StatusWarning.copy(alpha = 0.16f))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                .testTag("family_pending_req_badge_${family.id}")
+                        ) {
+                            Text(
+                                text = "${family.pendingRequestCount} req",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StatusWarning,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        if (family.unreadCount > 0) {
+                            Spacer(Modifier.width(6.dp))
+                        }
+                    }
                     if (family.isPending) {
                         Box(
                             modifier = Modifier

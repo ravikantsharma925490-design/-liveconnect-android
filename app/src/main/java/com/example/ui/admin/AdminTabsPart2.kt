@@ -28,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -44,6 +45,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.model.AdminConstants
+import com.example.data.model.AdminRole
+import com.example.data.model.OfficialSocialHandle
 import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusInfo
 import com.example.ui.theme.StatusSuccess
@@ -84,6 +87,11 @@ fun AdminOfficialChatTab(state: AdminUiState, vm: AdminViewModel) {
     var draft by remember { mutableStateOf("") }
     var imagePath by remember { mutableStateOf<String?>(null) }
     var editingId by remember { mutableStateOf<String?>(null) }
+    var annTitle by remember { mutableStateOf("") }
+    var annMessage by remember { mutableStateOf("") }
+
+    val canBroadcastOfficial = state.activeRole == AdminRole.SUPER_ADMIN ||
+        (state.activeRole == AdminRole.MODERATOR && state.officialChatModeratorsEnabled)
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
         if (uri != null) {
@@ -95,41 +103,124 @@ fun AdminOfficialChatTab(state: AdminUiState, vm: AdminViewModel) {
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Surface(shape = RoundedCornerShape(14.dp), color = CardBg, modifier = Modifier.fillMaxWidth().border(1.dp, CardBorder, RoundedCornerShape(14.dp))) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (editingId != null) "Edit Official Message" else "Broadcast to ALL Users", color = Color.White, fontWeight = FontWeight.Bold)
-                OutlinedTextField(value = draft, onValueChange = { draft = it }, label = { Text("Official announcement text") }, minLines = 2, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (editingId == null) {
-                        OutlinedButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) {
-                            Text(if (imagePath != null) "Image Attached" else "Attach Image")
-                        }
+    LazyColumn(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Surface(shape = RoundedCornerShape(14.dp), color = CardBg, modifier = Modifier.fillMaxWidth().border(1.dp, CardBorder, RoundedCornerShape(14.dp))) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(if (editingId != null) "Edit Official Message" else "Official Chat Broadcast", color = Color.White, fontWeight = FontWeight.Bold)
+                    if (!canBroadcastOfficial) {
+                        Text(
+                            "Moderator posting in Official Chat is currently disabled by Super Admin (enable in Settings & PIN).",
+                            color = StatusWarning,
+                            style = MaterialTheme.typography.bodySmall
+                        )
                     }
-                    Button(onClick = {
-                        val eid = editingId
-                        if (eid != null) {
-                            vm.editOfficial(eid, draft)
-                            editingId = null
-                        } else {
-                            vm.sendOfficial(draft, imagePath)
-                            imagePath = null
+                    OutlinedTextField(value = draft, onValueChange = { draft = it }, label = { Text("Official chat message") }, minLines = 2, modifier = Modifier.fillMaxWidth())
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (editingId == null) {
+                            OutlinedButton(
+                                onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                                enabled = canBroadcastOfficial,
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Text(if (imagePath != null) "Image Attached" else "Attach Image")
+                            }
                         }
-                        draft = ""
-                    }, enabled = draft.isNotBlank() || imagePath != null) {
-                        Text(if (editingId != null) "Save Edit" else "Send Broadcast")
+                        Button(
+                            onClick = {
+                                val eid = editingId
+                                if (eid != null) {
+                                    vm.editOfficial(eid, draft)
+                                    editingId = null
+                                } else {
+                                    vm.sendOfficial(draft, imagePath)
+                                    imagePath = null
+                                }
+                                draft = ""
+                            },
+                            enabled = canBroadcastOfficial && (draft.isNotBlank() || imagePath != null),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Text(if (editingId != null) "Save Edit" else "Send Broadcast")
+                        }
                     }
                 }
             }
         }
-        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(state.adminOfficialMessages, key = { it.id }) { m ->
-                Surface(shape = RoundedCornerShape(12.dp), color = CardBg, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(m.text, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+
+        items(state.adminOfficialMessages, key = { "official_${it.id}" }) { m ->
+            Surface(shape = RoundedCornerShape(12.dp), color = CardBg, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(m.text, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                    if (m.senderEmail.isNotBlank()) {
+                        Text("By ${m.senderEmail} · ${m.senderRole}", color = Color(0xFF94A3B8), style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (canBroadcastOfficial) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(onClick = { editingId = m.id; draft = m.text }) { Text("Edit") }
                             TextButton(onClick = { vm.deleteOfficialAdmin(m.id) }) { Text("Delete", color = StatusError) }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            HorizontalDivider(color = CardBorder, modifier = Modifier.padding(vertical = 4.dp))
+            Surface(shape = RoundedCornerShape(14.dp), color = CardBg, modifier = Modifier.fillMaxWidth().border(1.dp, CardBorder, RoundedCornerShape(14.dp))) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Global Announcements (Super Admin)", color = Color.White, fontWeight = FontWeight.Bold)
+                    if (state.activeRole == AdminRole.SUPER_ADMIN) {
+                        OutlinedTextField(
+                            value = annTitle,
+                            onValueChange = { annTitle = it.take(120) },
+                            label = { Text("Announcement title") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = annMessage,
+                            onValueChange = { annMessage = it.take(1000) },
+                            label = { Text("Announcement message") },
+                            minLines = 2,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Button(
+                            onClick = {
+                                vm.createAnnouncement(annTitle, annMessage) {
+                                    annTitle = ""
+                                    annMessage = ""
+                                }
+                            },
+                            enabled = annTitle.trim().isNotBlank() && annMessage.trim().isNotBlank(),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Text("Publish Global Announcement")
+                        }
+                    } else {
+                        Text(
+                            "Only Super Admin can publish or delete global announcements.",
+                            color = Color(0xFF94A3B8),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+        }
+
+        items(state.adminAnnouncements, key = { "ann_${it.id}" }) { ann ->
+            Surface(shape = RoundedCornerShape(12.dp), color = CardBg, modifier = Modifier.fillMaxWidth().border(1.dp, CardBorder, RoundedCornerShape(12.dp))) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(ann.title, color = StatusInfo, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                    Text(ann.message, color = Color.White, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        "${ann.createdByEmail.ifBlank { ann.createdBy }} · ${ann.createdAt.take(19)}",
+                        color = Color(0xFF94A3B8),
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                    if (state.activeRole == AdminRole.SUPER_ADMIN) {
+                        TextButton(onClick = { vm.deleteAnnouncement(ann.id) }) {
+                            Text("Delete Announcement", color = StatusError)
                         }
                     }
                 }
@@ -244,6 +335,8 @@ fun AdminSettingsPinTab(state: AdminUiState, vm: AdminViewModel) {
     var newPin by remember { mutableStateOf("") }
     var configKey by remember { mutableStateOf("chat_themes_config") }
     var configValue by remember { mutableStateOf(state.settingsMap["chat_themes_config"].orEmpty()) }
+    var moderatorsEnabled by remember(state.officialChatModeratorsEnabled) { mutableStateOf(state.officialChatModeratorsEnabled) }
+    var handlesDraft by remember(state.officialSocialHandles) { mutableStateOf(state.officialSocialHandles) }
 
     LazyColumn(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
@@ -259,8 +352,54 @@ fun AdminSettingsPinTab(state: AdminUiState, vm: AdminViewModel) {
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Button(onClick = { vm.setupOrChangePin(newPin); newPin = "" }, enabled = newPin.length == 6) {
+                    Button(onClick = { vm.setupOrChangePin(newPin); newPin = "" }, enabled = newPin.length == 6, modifier = Modifier.height(48.dp)) {
                         Text("Update Admin PIN")
+                    }
+                }
+            }
+        }
+        item {
+            Surface(shape = RoundedCornerShape(14.dp), color = CardBg, modifier = Modifier.fillMaxWidth().border(1.dp, CardBorder, RoundedCornerShape(14.dp))) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Official Chat & Social Handles (app_config/settings)", color = Color.White, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Allow Moderators in Official Chat", color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                            Text("Grants moderators permission to post & edit official messages", color = Color(0xFF94A3B8), style = MaterialTheme.typography.labelSmall)
+                        }
+                        Switch(checked = moderatorsEnabled, onCheckedChange = { moderatorsEnabled = it })
+                    }
+                    handlesDraft.forEachIndexed { idx, item ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedTextField(
+                                value = item.handle,
+                                onValueChange = { v ->
+                                    handlesDraft = handlesDraft.mapIndexed { i, h -> if (i == idx) h.copy(handle = v) else h }
+                                },
+                                label = { Text("${item.label} handle") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = item.url,
+                                onValueChange = { v ->
+                                    handlesDraft = handlesDraft.mapIndexed { i, h -> if (i == idx) h.copy(url = v) else h }
+                                },
+                                label = { Text("URL") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1.2f)
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = { vm.saveOfficialConfig(moderatorsEnabled, handlesDraft) },
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Text("Save Official Config")
                     }
                 }
             }
@@ -271,7 +410,7 @@ fun AdminSettingsPinTab(state: AdminUiState, vm: AdminViewModel) {
                     Text("App Settings & app_config (e.g. Chat Themes)", color = Color.White, fontWeight = FontWeight.Bold)
                     OutlinedTextField(value = configKey, onValueChange = { configKey = it }, label = { Text("Setting key") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = configValue, onValueChange = { configValue = it }, label = { Text("Value / JSON") }, minLines = 3, modifier = Modifier.fillMaxWidth())
-                    Button(onClick = { vm.updateAppSetting(configKey, configValue) }, enabled = configKey.isNotBlank()) {
+                    Button(onClick = { vm.updateAppSetting(configKey, configValue) }, enabled = configKey.isNotBlank(), modifier = Modifier.height(48.dp)) {
                         Text("Save Setting")
                     }
                 }

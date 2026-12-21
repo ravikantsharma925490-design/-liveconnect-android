@@ -14,12 +14,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.config.FirebaseClient
@@ -48,6 +52,7 @@ import com.example.ui.family.JoinFamilyModal
 import com.example.ui.family.ShareInviteDmModal
 import com.example.ui.moderation.BannedScreen
 import com.example.ui.moderation.OfficialChatWindow
+import com.example.ui.moderation.SupportTicketsModal
 import com.example.ui.notifications.NotificationCenterModal
 import com.example.ui.notifications.NotificationsViewModel
 import com.example.ui.chat.BubbleStylePickerModal
@@ -88,7 +93,6 @@ class MainActivity : ComponentActivity() {
 
         LiveConnectDatabaseHelper.getInstance(applicationContext).writableDatabase
         FirebaseClient.ensureInitialized(applicationContext)
-        adMobService.initialize(applicationContext)
         pendingIntentLink.value = extractDeepLink(intent)
 
         enableEdgeToEdge(
@@ -181,6 +185,40 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
+            val lifecycleOwner = LocalLifecycleOwner.current
+            DisposableEffect(lifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_START -> {
+                            viewModel.onAppForegroundChanged(true)
+                            notificationsVm.setAppForeground(true)
+                        }
+                        Lifecycle.Event.ON_STOP -> {
+                            viewModel.onAppForegroundChanged(false)
+                            notificationsVm.setAppForeground(false)
+                        }
+                        else -> Unit
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose {
+                    lifecycleOwner.lifecycle.removeObserver(observer)
+                }
+            }
+
+            LaunchedEffect(state.presenceEpoch) {
+                if (state.presenceEpoch > 0L && state.currentUser != null) {
+                    chatVm.refreshConversations(showSkeleton = false)
+                    socialVm.refreshPresenceViews()
+                }
+            }
+
+            LaunchedEffect(callsState.activeCall != null, callsState.callEnded != null) {
+                if (callsState.activeCall != null || callsState.callEnded != null) {
+                    adMobService.initialize(applicationContext)
+                }
+            }
+
             LaunchedEffect(pendingIntentLink.value, state.currentUser?.id) {
                 val link = pendingIntentLink.value
                 if (!link.isNullOrBlank()) {
@@ -223,7 +261,9 @@ class MainActivity : ComponentActivity() {
                                 OfficialChatWindow(
                                     messages = adminState.officialMessages,
                                     onBack = adminVm::closeOfficialChat,
-                                    onDeleteForMe = adminVm::deleteOfficialMessageForMe
+                                    onDeleteForMe = adminVm::deleteOfficialMessageForMe,
+                                    onClearForMe = adminVm::clearOfficialChatForMe,
+                                    onMarkAsRead = adminVm::markOfficialChatRead
                                 )
                             }
                             state.pendingVerification != null -> {
@@ -261,7 +301,7 @@ class MainActivity : ComponentActivity() {
                                     onForgotPassword = viewModel::forgotPassword,
                                     onClearSavedHint = viewModel::clearSavedLoginHint,
                                     onContinueGoogle = viewModel::continueWithGoogle,
-                                    onContinuePasskey = viewModel::signInWithPasskeyHint,
+                                    onContinuePasskey = viewModel::signInWithPasskey,
                                     onClearError = viewModel::clearAuthError
                                 )
                             }
@@ -477,6 +517,7 @@ class MainActivity : ComponentActivity() {
                                     onRemovePasskey = viewModel::removePasskey,
                                     onMarkAllAlertsRead = viewModel::markAllAlertsRead,
                                     onLogoutDevice = viewModel::removeDeviceSession,
+                                    onLogoutAllOtherDevices = viewModel::logoutAllOtherDevices,
                                     onBeginTotpSetup = viewModel::beginTotpSetup,
                                     onEnableTwoStep = viewModel::enableTwoStep,
                                     onDisableTwoStep = viewModel::disableTwoStep,
@@ -487,6 +528,19 @@ class MainActivity : ComponentActivity() {
                                     onDeleteAccount = viewModel::scheduleAccountDeletion,
                                     onSignOut = viewModel::signOut,
                                     onShowToast = { msg -> viewModel.showToast(msg) },
+                                    onVerifyPassword = viewModel::verifyCurrentPasswordForStepUp,
+                                    onVerifyGoogle = viewModel::reverifyGoogleForStepUp,
+                                    onSendEmailChallenge = { viewModel.sendStepUpEmailChallenge("security_action") },
+                                    onVerifyEmailCode = viewModel::verifyStepUpEmailCode,
+                                    onVerifyEmailLink = viewModel::verifyStepUpEmailLink,
+                                    onOpenEditProfile = {
+                                        viewModel.closeSettings()
+                                        viewModel.openEditProfile()
+                                    },
+                                    onOpenVerification = {
+                                        viewModel.closeSettings()
+                                        socialVm.openVerificationModal()
+                                    },
                                     blockedUsers = socialState.blockedUsers,
                                     onUnblockUser = socialVm::unblockUser,
                                     onSwitchedToPublic = socialVm::autoAcceptPendingOnPublicSwitch,
@@ -501,7 +555,10 @@ class MainActivity : ComponentActivity() {
                                     onReplySupportTicket = adminVm::replySupportTicketAsUser,
                                     onCloseSupportTicket = adminVm::closeSupportTicketAsUser,
                                     adminAvailableRole = adminState.availableRole,
-                                    onOpenAdminPanel = adminVm::openAdminPanel
+                                    onOpenAdminPanel = adminVm::openAdminPanel,
+                                    officialSocialHandles = adminState.officialSocialHandles,
+                                    onOpenSupportTickets = adminVm::openSupportTicketsModal,
+                                    initialPage = state.settingsInitialPage
                                 )
                             }
                             else -> {
@@ -516,7 +573,7 @@ class MainActivity : ComponentActivity() {
                                     onToggleSkeletonPreview = viewModel::toggleSkeletonPreview,
                                     onOpenEditProfile = viewModel::openEditProfile,
                                     onCloseEditProfile = viewModel::closeEditProfile,
-                                    onOpenSettings = viewModel::openSettings,
+                                    onOpenSettings = { viewModel.openSettings() },
                                     onOpenAddFriends = socialVm::openAddFriends,
                                     onSearchQueryChange = socialVm::updateSearchQuery,
                                     onRefreshSearch = socialVm::refreshSearch,
@@ -808,37 +865,66 @@ class MainActivity : ComponentActivity() {
                                         notificationsVm.markRead(n.id)
                                         notificationsVm.closeCenter()
                                         when (n.type) {
-                                            NotificationType.CALL_AUDIO, NotificationType.CALL_VIDEO ->
+                                            NotificationType.CALL_AUDIO,
+                                            NotificationType.CALL_VIDEO ->
                                                 viewModel.selectTab(com.example.ui.screens.LiveConnectTab.Calls)
-                                            NotificationType.MESSAGE ->
+                                            NotificationType.MESSAGE -> {
                                                 viewModel.selectTab(com.example.ui.screens.LiveConnectTab.Messages)
-                                            NotificationType.FOLLOW, NotificationType.FOLLOW_BACK,
-                                            NotificationType.FOLLOW_REQUEST, NotificationType.FOLLOW_REQUEST_ACCEPTED ->
+                                                chatVm.openConversationById(n.referenceId, n.actorId)
+                                            }
+                                            NotificationType.FOLLOW_REQUEST ->
+                                                socialVm.openFollowsModal(user.id, 2)
+                                            NotificationType.FOLLOW,
+                                            NotificationType.FOLLOW_BACK,
+                                            NotificationType.FOLLOW_REQUEST_ACCEPTED ->
                                                 n.actorId?.let { socialVm.openUserProfile(it) }
                                             NotificationType.FAMILY_INVITE,
-                                            NotificationType.FAMILY_MESSAGE,
-                                            NotificationType.FAMILY_MENTION,
-                                            NotificationType.FAMILY_JOIN_REQUEST,
-                                            NotificationType.FAMILY_JOIN_APPROVED,
-                                            NotificationType.FAMILY_JOIN_REJECTED,
                                             NotificationType.FAMILY_DELETED ->
                                                 viewModel.selectTab(com.example.ui.screens.LiveConnectTab.Family)
+                                            NotificationType.FAMILY_JOIN_REQUEST -> {
+                                                viewModel.selectTab(com.example.ui.screens.LiveConnectTab.Family)
+                                                familyVm.openFamilyById(n.referenceId, openInfo = true)
+                                            }
+                                            NotificationType.FAMILY_MESSAGE,
+                                            NotificationType.FAMILY_MENTION,
+                                            NotificationType.FAMILY_JOIN_APPROVED,
+                                            NotificationType.FAMILY_JOIN_REJECTED,
+                                            NotificationType.FAMILY_MESSAGE_REPORT -> {
+                                                viewModel.selectTab(com.example.ui.screens.LiveConnectTab.Family)
+                                                familyVm.openFamilyById(n.referenceId)
+                                            }
                                             NotificationType.OFFICIAL_CHAT,
                                             NotificationType.ANNOUNCEMENT ->
                                                 adminVm.openOfficialChat()
-                                            NotificationType.SUPPORT_REPLY,
+                                            NotificationType.VERIFICATION_APPROVED,
+                                            NotificationType.VERIFICATION_REJECTED ->
+                                                viewModel.selectTab(com.example.ui.screens.LiveConnectTab.Profile)
+                                            NotificationType.SUPPORT_REPLY ->
+                                                adminVm.openSupportTicketsModal(n.referenceId)
                                             NotificationType.ACCOUNT_WARNING,
                                             NotificationType.ACCOUNT_RESTRICTED,
                                             NotificationType.ACCOUNT_SUSPENDED,
                                             NotificationType.ACCOUNT_DISABLED,
                                             NotificationType.ACCOUNT_RESTORED,
                                             NotificationType.APPEAL_UPDATE ->
-                                                viewModel.openSettings()
+                                                viewModel.openSettings("status")
                                             else -> Unit
                                         }
                                     },
                                     onDeleteItem = notificationsVm::deleteNotification,
                                     onDismiss = notificationsVm::closeCenter
+                                )
+                            }
+
+                            if (adminState.showSupportTicketsModal) {
+                                SupportTicketsModal(
+                                    tickets = adminState.myTickets,
+                                    selectedTicketId = adminState.selectedTicketId,
+                                    onSelectTicket = adminVm::selectSupportTicket,
+                                    onCreateTicket = adminVm::createSupportTicket,
+                                    onReplyTicket = adminVm::replySupportTicketAsUser,
+                                    onCloseTicket = adminVm::closeSupportTicketAsUser,
+                                    onDismiss = adminVm::closeSupportTicketsModal
                                 )
                             }
 
@@ -889,6 +975,9 @@ class MainActivity : ComponentActivity() {
                                     onLeaveFamily = familyVm::leaveFamily,
                                     onDeleteFamily = familyVm::deleteFamily,
                                     onReportFamily = { familyVm.openReportModal(null) },
+                                    onRenameFamily = { name -> familyVm.updateFamilySettings(newName = name) },
+                                    onChangePhoto = familyVm::updateFamilyPhotoFromUri,
+                                    onClearChat = familyVm::clearChatForMe,
                                     onToast = { msg -> viewModel.showToast(msg) },
                                     onDismiss = familyVm::closeInfoDrawer
                                 )

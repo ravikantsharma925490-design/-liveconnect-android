@@ -281,7 +281,7 @@ fun CreateFamilyModal(
                                         .padding(vertical = 6.dp, horizontal = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    UserAvatar(displayName = user.displayName, isOnline = user.isOnline, size = 36.dp)
+                                    UserAvatar(displayName = user.displayName, avatarUrl = user.avatarUrl, isOnline = user.isOnline, size = 36.dp)
                                     Spacer(Modifier.width(10.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -580,7 +580,7 @@ fun ShareInviteDmModal(
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                UserAvatar(displayName = user.displayName, isOnline = user.isOnline, size = 40.dp)
+                                UserAvatar(displayName = user.displayName, avatarUrl = user.avatarUrl, isOnline = user.isOnline, size = 40.dp)
                                 Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {

@@ -659,29 +659,55 @@ class SocialRepository(
         title: String,
         messageSuffix: String
     ) {
-        if (recipientId == actorId) return
+        if (recipientId == actorId || recipientId.isBlank() || actorId.isBlank()) return
         val db = dbHelper.writableDatabase
         val blocked = getBlockedIdsBothWays(recipientId)
         if (actorId in blocked) return
+        val id = CryptoUtils.generateId("ntf")
+        val now = nowIso()
+        var actorName = "Someone"
+        var actorUsername = ""
+        var actorAvatar: String? = null
         runCatching {
-            val actorName = db.rawQuery(
-                "SELECT display_name FROM profiles WHERE id = ? LIMIT 1",
+            db.rawQuery(
+                "SELECT display_name, username, avatar_url FROM profiles WHERE id = ? LIMIT 1",
                 arrayOf(actorId)
-            ).use { if (it.moveToFirst()) it.getString(0) else null } ?: "Someone"
+            ).use {
+                if (it.moveToFirst()) {
+                    actorName = it.getString(0)?.takeIf { s -> s.isNotBlank() } ?: "Someone"
+                    actorUsername = it.getString(1).orEmpty()
+                    actorAvatar = it.getString(2)?.takeIf { s -> s.isNotBlank() }
+                }
+            }
+            val body = "$actorName $messageSuffix".take(1000)
             db.execSQL(
                 """INSERT INTO notifications (id, user_id, actor_id, type, title, message, reference_id, is_read, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)""",
-                arrayOf(
-                    CryptoUtils.generateId("ntf"),
-                    recipientId,
-                    actorId,
-                    type,
-                    title,
-                    "$actorName $messageSuffix",
-                    actorId,
-                    nowIso()
-                )
+                arrayOf(id, recipientId, actorId, type, title.take(160), body, actorId, now)
             )
+            val fs = FirebaseClient.getFirestore(context)
+            if (fs != null && isFirebaseSignedIn()) {
+                val payload = hashMapOf<String, Any>(
+                    "id" to id,
+                    "userId" to recipientId,
+                    "actorId" to actorId,
+                    "actorDisplayName" to actorName.take(80),
+                    "actorUsername" to actorUsername.take(32),
+                    "type" to type,
+                    "title" to title.take(160),
+                    "message" to body,
+                    "referenceId" to actorId,
+                    "isRead" to false,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+                val safeAvatar = actorAvatar?.takeIf { !it.startsWith("data:") && it.length <= 1024 }
+                if (!safeAvatar.isNullOrBlank()) payload["actorAvatarUrl"] = safeAvatar
+                fs.collection(FirestoreCollections.USERS)
+                    .document(recipientId)
+                    .collection(FirestoreCollections.USER_NOTIFICATIONS)
+                    .document(id)
+                    .set(payload)
+            }
         }
     }
 
@@ -741,7 +767,7 @@ class SocialRepository(
     // Block & Report System
     // -------------------------------------------------------------------------
 
-    private fun getBlockedIdsBothWays(userId: String): Set<String> {
+    fun getBlockedIdsBothWays(userId: String): Set<String> {
         val db = dbHelper.readableDatabase
         val set = HashSet<String>()
         db.rawQuery(
@@ -1257,7 +1283,10 @@ class SocialRepository(
             isVerified = intVal("is_verified") == 1,
             isPrivate = intVal("is_private") == 1,
             findFriendsEnabled = intVal("find_friends_enabled", 1) == 1,
-            isOnline = intVal("is_online") == 1,
+            isOnline = com.example.social.PresenceFormatter.isEffectivelyOnline(
+                isOnline = intVal("is_online") == 1,
+                lastSeenIso = str("last_seen")
+            ),
             lastSeen = str("last_seen").orEmpty(),
             createdAt = str("created_at").orEmpty()
         )

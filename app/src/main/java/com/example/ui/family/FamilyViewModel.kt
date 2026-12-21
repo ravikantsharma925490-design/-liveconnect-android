@@ -6,7 +6,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.chat.MediaUploadService
 import com.example.chat.VoiceRecorderHelper
+import com.example.config.FirebaseClient
+import com.example.config.FirestoreCollections
 import com.example.data.local.FamilyRepository
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.ListenerRegistration
 import com.example.data.local.NotificationsRepository
 import com.example.data.local.SocialRepository
 import com.example.data.model.FamilyConstants
@@ -88,6 +92,12 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
     private var typingStopJob: Job? = null
     private var typingPollJob: Job? = null
     private var recordingPollJob: Job? = null
+    private var invitesListener: ListenerRegistration? = null
+    private var familyMetaListener: ListenerRegistration? = null
+    private var familyMessagesListener: ListenerRegistration? = null
+    private var familyTypingListener: ListenerRegistration? = null
+    private var familyReadsListener: ListenerRegistration? = null
+    private var familyRequestsListener: ListenerRegistration? = null
 
     fun attachSession(
         userId: String?,
@@ -106,6 +116,9 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
         activeUserId = userId
         if (userId == null) {
             stopTypingJobs()
+            detachActiveFamilyListeners()
+            invitesListener?.remove()
+            invitesListener = null
             voiceRecorder.stopPlayback()
             voiceRecorder.stopRecording(discard = true)
             _state.update { FamilyUiState(pendingDeepLinkCode = it.pendingDeepLinkCode) }
@@ -113,6 +126,7 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (changed) {
             refreshAll(showSkeleton = true)
+            startInvitesListener(userId)
             val queued = _state.value.pendingDeepLinkCode
             if (!queued.isNullOrBlank()) {
                 _state.update {
@@ -123,6 +137,177 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             }
+        }
+    }
+
+    private fun startInvitesListener(userId: String) {
+        invitesListener?.remove()
+        val fs = FirebaseClient.getFirestore(getApplication()) ?: return
+        if (FirebaseAuth.getInstance().currentUser == null) return
+        invitesListener = fs.collection(FirestoreCollections.USERS)
+            .document(userId)
+            .collection("family_invites")
+            .addSnapshotListener { snap, _ ->
+                if (snap == null) return@addSnapshotListener
+                viewModelScope.launch {
+                    for (doc in snap.documents) {
+                        val famId = doc.getString("familyId") ?: continue
+                        val inviterId = doc.getString("inviterId") ?: continue
+                        familyRepo.upsertInviteFromRemote(
+                            inviteId = doc.getString("id") ?: doc.id,
+                            familyId = famId,
+                            familyName = doc.getString("familyName") ?: "Family",
+                            familyPhotoUrl = doc.getString("familyPhotoUrl"),
+                            inviterId = inviterId,
+                            inviterName = doc.getString("inviterName") ?: "Member",
+                            inviteeId = userId,
+                            status = doc.getString("status") ?: "pending"
+                        )
+                    }
+                    refreshAll()
+                }
+            }
+    }
+
+    private fun detachActiveFamilyListeners() {
+        familyMetaListener?.remove()
+        familyMetaListener = null
+        familyMessagesListener?.remove()
+        familyMessagesListener = null
+        familyTypingListener?.remove()
+        familyTypingListener = null
+        familyReadsListener?.remove()
+        familyReadsListener = null
+        familyRequestsListener?.remove()
+        familyRequestsListener = null
+    }
+
+    private fun startActiveFamilyListeners(family: FamilySummary, uid: String) {
+        detachActiveFamilyListeners()
+        val fs = FirebaseClient.getFirestore(getApplication()) ?: return
+        if (FirebaseAuth.getInstance().currentUser == null) return
+        val famRef = fs.collection(FirestoreCollections.FAMILIES).document(family.id)
+
+        // Live metadata sync (name, photo, settings, invite link, last message)
+        familyMetaListener = famRef.addSnapshotListener { doc, _ ->
+            if (doc == null || !doc.exists()) return@addSnapshotListener
+            viewModelScope.launch {
+                familyRepo.upsertFamilyMetaFromRemote(
+                    familyId = family.id,
+                    name = doc.getString("name"),
+                    photoUrl = doc.getString("photoUrl"),
+                    memberCount = doc.getLong("memberCount")?.toInt(),
+                    joinApprovalRequired = doc.getBoolean("joinApprovalRequired"),
+                    onlyAdminsCanSend = doc.getBoolean("onlyAdminsCanSend"),
+                    inviteCode = doc.getString("inviteCode"),
+                    inviteLinkEnabled = doc.getBoolean("inviteLinkEnabled"),
+                    lastMessageText = doc.getString("lastMessageText"),
+                    lastMessageSenderName = doc.getString("lastMessageSenderName")
+                )
+                refreshAll()
+            }
+        }
+
+        // Live shared messages sync
+        familyMessagesListener = famRef.collection("messages")
+            .addSnapshotListener { snap, _ ->
+                if (snap == null) return@addSnapshotListener
+                viewModelScope.launch {
+                    for (doc in snap.documents) {
+                        val msgId = doc.getString("id") ?: doc.id
+                        val senderId = doc.getString("senderId") ?: continue
+                        val createdIso = doc.getTimestamp("createdAt")?.toDate()?.toInstant()?.toString()
+                            ?: java.time.Instant.now().toString()
+                        val rawReactions = doc.get("reactions") as? Map<*, *>
+                        val parsedReactions = rawReactions?.entries?.associate { (k, v) ->
+                            val list = (v as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                            k.toString() to list
+                        }.orEmpty()
+                        val rawMentions = (doc.get("mentions") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+                        familyRepo.upsertMessageFromRemote(
+                            familyId = family.id,
+                            msgId = msgId,
+                            senderId = senderId,
+                            senderName = doc.getString("senderName") ?: "Member",
+                            senderUsername = doc.getString("senderUsername").orEmpty(),
+                            senderAvatar = doc.getString("senderAvatar"),
+                            senderRole = doc.getString("senderRole") ?: "member",
+                            senderRelationTag = doc.getString("senderRelationTag"),
+                            type = doc.getString("type") ?: "text",
+                            content = doc.getString("content").orEmpty(),
+                            mediaUrl = doc.getString("mediaUrl"),
+                            mediaType = doc.getString("mediaType"),
+                            replyToMessageId = doc.getString("replyToMessageId"),
+                            mentions = rawMentions,
+                            reactions = parsedReactions,
+                            isPinned = doc.getBoolean("isPinned") == true,
+                            isDeleted = doc.getBoolean("isDeleted") == true,
+                            createdAtIso = createdIso
+                        )
+                    }
+                    reloadLatestMessages()
+                }
+            }
+
+        // Live typing indicators (families <= 50)
+        if (family.memberCount <= FamilyConstants.FAMILY_LARGE_THRESHOLD) {
+            familyTypingListener = famRef.collection("typing")
+                .addSnapshotListener { snap, _ ->
+                    if (snap == null) return@addSnapshotListener
+                    val now = System.currentTimeMillis()
+                    val names = snap.documents.mapNotNull { doc ->
+                        val tUid = doc.getString("userId") ?: doc.id
+                        val exp = doc.getLong("expiresAt") ?: 0L
+                        if (tUid != uid && exp > now) doc.getString("displayName") else null
+                    }.distinct().take(5)
+                    _state.update { it.copy(typingUsers = names) }
+                }
+        }
+
+        // Live read receipts
+        familyReadsListener = famRef.collection("reads")
+            .addSnapshotListener { snap, _ ->
+                if (snap == null) return@addSnapshotListener
+                viewModelScope.launch {
+                    for (doc in snap.documents) {
+                        val rUid = doc.getString("userId") ?: doc.id
+                        val mId = doc.getString("messageId") ?: continue
+                        val dName = doc.getString("displayName") ?: "Member"
+                        familyRepo.upsertReadFromRemote(family.id, rUid, dName, mId)
+                    }
+                    if (_state.value.activeFamily?.id == family.id) {
+                        val refreshed = familyRepo.loadMessagesPage(
+                            familyId = family.id,
+                            limit = maxOf(FamilyConstants.FAMILY_MESSAGES_PAGE_SIZE, _state.value.messages.size),
+                            viewerUserId = uid
+                        )
+                        _state.update { it.copy(messages = refreshed) }
+                    }
+                }
+            }
+
+        // Live join requests for owners & admins
+        if (family.isAdminOrOwner) {
+            familyRequestsListener = famRef.collection("requests")
+                .addSnapshotListener { snap, _ ->
+                    if (snap == null) return@addSnapshotListener
+                    viewModelScope.launch {
+                        for (doc in snap.documents) {
+                            val rUid = doc.getString("userId") ?: doc.id
+                            familyRepo.upsertRequestFromRemote(
+                                familyId = family.id,
+                                userId = rUid,
+                                displayName = doc.getString("displayName") ?: "User",
+                                username = doc.getString("username").orEmpty(),
+                                avatarUrl = doc.getString("avatarUrl"),
+                                status = doc.getString("status") ?: "pending"
+                            )
+                        }
+                        val reqs = familyRepo.listPendingRequests(family.id)
+                        _state.update { it.copy(pendingRequests = reqs) }
+                        refreshAll()
+                    }
+                }
         }
     }
 
@@ -308,6 +493,21 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
     // Active Family Chat
     // -------------------------------------------------------------------------
 
+    fun openFamilyById(familyId: String?, openInfo: Boolean = false) {
+        val uid = activeUserId ?: return
+        if (familyId.isNullOrBlank()) return
+        viewModelScope.launch {
+            val fam = _state.value.families.firstOrNull { it.id == familyId }
+                ?: familyRepo.listMyFamilies(uid).firstOrNull { it.id == familyId }
+            if (fam != null && !fam.isPending) {
+                openFamily(fam)
+                if (openInfo) {
+                    openInfoDrawer()
+                }
+            }
+        }
+    }
+
     fun openFamily(family: FamilySummary) {
         if (family.isPending) {
             toast("Waiting for admin approval to join ${family.name}", ToastTone.Info)
@@ -325,7 +525,11 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         viewModelScope.launch {
-            val page = familyRepo.loadMessagesPage(family.id, limit = FamilyConstants.FAMILY_MESSAGES_PAGE_SIZE)
+            val page = familyRepo.loadMessagesPage(
+                familyId = family.id,
+                limit = FamilyConstants.FAMILY_MESSAGES_PAGE_SIZE,
+                viewerUserId = uid
+            )
             val members = familyRepo.listMembers(family.id, includeRemoved = false, limit = FamilyConstants.FAMILY_MEMBERS_PAGE_SIZE)
             val pendingReqs = if (family.isAdminOrOwner) familyRepo.listPendingRequests(family.id) else emptyList()
             page.lastOrNull()?.let { latest ->
@@ -344,6 +548,7 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
             }
             refreshAll()
             startTypingPolling(family)
+            startActiveFamilyListeners(family, uid)
         }
     }
 
@@ -354,6 +559,7 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
             viewModelScope.launch { familyRepo.setTypingStatus(famId, uid, activeDisplayName, false) }
         }
         stopTypingJobs()
+        detachActiveFamilyListeners()
         voiceRecorder.stopPlayback()
         voiceRecorder.stopRecording(discard = true)
         _state.update {
@@ -371,6 +577,7 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun loadOlderMessages() {
+        val uid = activeUserId ?: return
         val fam = _state.value.activeFamily ?: return
         val current = _state.value.messages
         if (_state.value.isLoadingOlder || !_state.value.hasMoreOlder || current.isEmpty()) return
@@ -380,7 +587,8 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
             val older = familyRepo.loadMessagesPage(
                 familyId = fam.id,
                 beforeIso = oldestIso,
-                limit = FamilyConstants.FAMILY_MESSAGES_PAGE_SIZE
+                limit = FamilyConstants.FAMILY_MESSAGES_PAGE_SIZE,
+                viewerUserId = uid
             )
             _state.update {
                 it.copy(
@@ -396,7 +604,11 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
         val uid = activeUserId ?: return
         val fam = _state.value.activeFamily ?: return
         viewModelScope.launch {
-            val page = familyRepo.loadMessagesPage(fam.id, limit = maxOf(FamilyConstants.FAMILY_MESSAGES_PAGE_SIZE, _state.value.messages.size))
+            val page = familyRepo.loadMessagesPage(
+                familyId = fam.id,
+                limit = maxOf(FamilyConstants.FAMILY_MESSAGES_PAGE_SIZE, _state.value.messages.size),
+                viewerUserId = uid
+            )
             page.lastOrNull()?.let { latest ->
                 familyRepo.markLatestRead(fam.id, uid, activeDisplayName, latest.id)
             }
@@ -773,13 +985,58 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun updateFamilySettings(joinApprovalRequired: Boolean? = null, onlyAdminsCanSend: Boolean? = null, newName: String? = null) {
+    fun updateFamilySettings(
+        joinApprovalRequired: Boolean? = null,
+        onlyAdminsCanSend: Boolean? = null,
+        newName: String? = null,
+        newPhotoUrl: String? = null
+    ) {
         val uid = activeUserId ?: return
         val fam = _state.value.activeFamily ?: return
         viewModelScope.launch {
-            familyRepo.updateFamilySettings(fam.id, uid, newName, joinApprovalRequired, onlyAdminsCanSend)
-                .onSuccess { refreshAll() }
+            familyRepo.updateFamilySettings(fam.id, uid, newName, joinApprovalRequired, onlyAdminsCanSend, newPhotoUrl)
+                .onSuccess {
+                    refreshAll()
+                    if (newName != null) toast("Family name updated", ToastTone.Success)
+                }
                 .onFailure { toast(it.message ?: "Could not update settings", ToastTone.Warning) }
+        }
+    }
+
+    fun updateFamilyPhotoFromUri(uri: Uri) {
+        val uid = activeUserId ?: return
+        val fam = _state.value.activeFamily ?: return
+        viewModelScope.launch {
+            mediaService.prepareAndUpload(uri, "profile")
+                .onSuccess { res ->
+                    val newUrl = res.remoteUrl ?: res.localPath
+                    val oldUrl = fam.photoUrl
+                    familyRepo.updateFamilySettings(fam.id, uid, newPhotoUrl = newUrl)
+                        .onSuccess {
+                            if (!oldUrl.isNullOrBlank() && oldUrl.startsWith("https://") && oldUrl != newUrl) {
+                                viewModelScope.launch {
+                                    mediaService.deleteCloudAsset(remoteUrl = oldUrl, resourceType = "image")
+                                }
+                            }
+                            refreshAll()
+                            toast("Family photo updated", ToastTone.Success)
+                        }
+                        .onFailure { toast(it.message ?: "Could not update photo", ToastTone.Warning) }
+                }
+                .onFailure { err ->
+                    toast(err.message ?: "Could not upload photo", ToastTone.Error)
+                }
+        }
+    }
+
+    fun clearChatForMe() {
+        val uid = activeUserId ?: return
+        val fam = _state.value.activeFamily ?: return
+        viewModelScope.launch {
+            familyRepo.clearChatForMe(fam.id, uid)
+            _state.update { it.copy(messages = emptyList(), hasMoreOlder = false) }
+            refreshAll()
+            toast("Chat cleared for you")
         }
     }
 
@@ -876,6 +1133,9 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         stopTypingJobs()
+        detachActiveFamilyListeners()
+        invitesListener?.remove()
+        invitesListener = null
         recordingPollJob?.cancel()
         voiceRecorder.stopPlayback()
         voiceRecorder.stopRecording(discard = true)
