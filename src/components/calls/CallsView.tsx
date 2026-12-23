@@ -101,35 +101,44 @@ export function CallsView({
     }
 
     let cancelled = false;
+    let sigTimer: ReturnType<typeof setInterval> | null = null;
     lastSignalAtRef.current = '';
     setWebrtcState('connecting');
 
-    const pc = new RTCPeerConnection({
-      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-    });
-    pcRef.current = pc;
+    const initPeerAndSignaling = async () => {
+      let iceServers: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }];
+      try {
+        const turnRes = await apiRequest<{ iceServers?: RTCIceServer[] }>('/api/webrtc/turn');
+        if (Array.isArray(turnRes.iceServers) && turnRes.iceServers.length > 0) {
+          iceServers = turnRes.iceServers;
+        }
+      } catch {}
 
-    pc.onicecandidate = (ev) => {
-      if (ev.candidate) {
-        apiRequest(`/api/calls/${activeCall.id}/signal`, {
-          method: 'POST',
-          body: { signalType: 'ice', payload: ev.candidate }
-        }).catch(() => {});
-      }
-    };
+      if (cancelled) return;
 
-    pc.ontrack = (ev) => {
-      if (remoteVideoRef.current && ev.streams[0]) {
-        remoteVideoRef.current.srcObject = ev.streams[0];
-      }
-      setWebrtcState('connected');
-    };
+      const pc = new RTCPeerConnection({ iceServers });
+      pcRef.current = pc;
 
-    pc.onconnectionstatechange = () => {
-      setWebrtcState(pc.connectionState);
-    };
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          apiRequest(`/api/calls/${activeCall.id}/signal`, {
+            method: 'POST',
+            body: { signalType: 'ice', payload: ev.candidate }
+          }).catch(() => {});
+        }
+      };
 
-    const startMediaAndOffer = async () => {
+      pc.ontrack = (ev) => {
+        if (remoteVideoRef.current && ev.streams[0]) {
+          remoteVideoRef.current.srcObject = ev.streams[0];
+        }
+        setWebrtcState('connected');
+      };
+
+      pc.onconnectionstatechange = () => {
+        setWebrtcState(pc.connectionState);
+      };
+
       try {
         const stream = await navigator.mediaDevices?.getUserMedia({
           audio: true,
@@ -144,6 +153,8 @@ export function CallsView({
         setWebrtcState('audio_unavailable_signaling_only');
       }
 
+      if (cancelled) return;
+
       if (activeCall.caller_id === myUserId) {
         try {
           const offer = await pc.createOffer();
@@ -154,41 +165,42 @@ export function CallsView({
           });
         } catch {}
       }
+
+      sigTimer = setInterval(async () => {
+        if (cancelled) return;
+        try {
+          const res = await apiRequest<{
+            signals: Array<{ signalType: string; payload: any; createdAt: string }>;
+          }>(`/api/calls/${activeCall.id}/signals?since=${encodeURIComponent(lastSignalAtRef.current)}`);
+          for (const sig of res.signals || []) {
+            lastSignalAtRef.current = sig.createdAt;
+            if (sig.signalType === 'offer' && activeCall.callee_id === myUserId) {
+              await pc.setRemoteDescription(new RTCSessionDescription(sig.payload));
+              const answer = await pc.createAnswer();
+              await pc.setLocalDescription(answer);
+              await apiRequest(`/api/calls/${activeCall.id}/signal`, {
+                method: 'POST',
+                body: { signalType: 'answer', payload: answer }
+              });
+            } else if (sig.signalType === 'answer' && activeCall.caller_id === myUserId) {
+              if (!pc.currentRemoteDescription) {
+                await pc.setRemoteDescription(new RTCSessionDescription(sig.payload));
+              }
+            } else if (sig.signalType === 'ice') {
+              await pc.addIceCandidate(new RTCIceCandidate(sig.payload)).catch(() => {});
+            }
+          }
+        } catch {}
+      }, 2000);
     };
 
-    startMediaAndOffer();
-
-    const sigTimer = setInterval(async () => {
-      if (cancelled) return;
-      try {
-        const res = await apiRequest<{
-          signals: Array<{ signalType: string; payload: any; createdAt: string }>;
-        }>(`/api/calls/${activeCall.id}/signals?since=${encodeURIComponent(lastSignalAtRef.current)}`);
-        for (const sig of res.signals || []) {
-          lastSignalAtRef.current = sig.createdAt;
-          if (sig.signalType === 'offer' && activeCall.callee_id === myUserId) {
-            await pc.setRemoteDescription(new RTCSessionDescription(sig.payload));
-            const answer = await pc.createAnswer();
-            await pc.setLocalDescription(answer);
-            await apiRequest(`/api/calls/${activeCall.id}/signal`, {
-              method: 'POST',
-              body: { signalType: 'answer', payload: answer }
-            });
-          } else if (sig.signalType === 'answer' && activeCall.caller_id === myUserId) {
-            if (!pc.currentRemoteDescription) {
-              await pc.setRemoteDescription(new RTCSessionDescription(sig.payload));
-            }
-          } else if (sig.signalType === 'ice') {
-            await pc.addIceCandidate(new RTCIceCandidate(sig.payload)).catch(() => {});
-          }
-        }
-      } catch {}
-    }, 2000);
+    initPeerAndSignaling();
 
     return () => {
       cancelled = true;
-      clearInterval(sigTimer);
-      pc.close();
+      if (sigTimer) clearInterval(sigTimer);
+      pcRef.current?.close();
+      pcRef.current = null;
     };
   }, [activeCall?.id]);
 

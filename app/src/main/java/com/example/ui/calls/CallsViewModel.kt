@@ -36,6 +36,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.webrtc.EglBase
+import org.webrtc.VideoSink
 
 data class CallsUiState(
     val history: List<CallRecord> = emptyList(),
@@ -44,6 +46,7 @@ data class CallsUiState(
     val missedBadgeCount: Int = 0,
     val incomingCall: ActiveCallSession? = null,
     val activeCall: ActiveCallSession? = null,
+    val hasRemoteVideo: Boolean = false,
     val callEnded: CallEndedSummary? = null,
     val showNewCallModal: Boolean = false,
     val newCallCandidates: List<SocialUserCard> = emptyList(),
@@ -224,9 +227,7 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
                     audioRouter.applyRoute(defaultRoute)
                     val prefs = notificationsRepo.getSettings(uid)
                     tones.startOutgoingRingback(enabled = prefs.callRingtones)
-                    viewModelScope.launch {
-                        WebRtcIceConfig.fetchTurnServersFromBackend(getApplication(), tokenProvider())
-                    }
+                    WebRtcIceConfig.fetchTurnServersFromBackend(getApplication(), tokenProvider())
                     startP2p(session)
                     listenActiveCallDoc(record.id)
                     // Send notification record for callee
@@ -354,15 +355,30 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(callEnded = null) }
     }
 
+    fun getEglContext(): EglBase.Context = WebRtcP2pSession.getEglContext()
+
+    fun attachLocalVideoSink(sink: VideoSink?) {
+        p2pSession?.attachLocalSink(sink)
+    }
+
+    fun attachRemoteVideoSink(sink: VideoSink?) {
+        p2pSession?.attachRemoteSink(sink)
+    }
+
     fun toggleMute() {
-        _state.update { st -> st.copy(activeCall = st.activeCall?.copy(isMuted = !st.activeCall.isMuted)) }
+        val nextMuted = !(_state.value.activeCall?.isMuted ?: false)
+        p2pSession?.setMuted(nextMuted)
+        _state.update { st -> st.copy(activeCall = st.activeCall?.copy(isMuted = nextMuted)) }
     }
 
     fun toggleCamera() {
-        _state.update { st -> st.copy(activeCall = st.activeCall?.copy(isCameraEnabled = !st.activeCall.isCameraEnabled)) }
+        val nextEnabled = !(_state.value.activeCall?.isCameraEnabled ?: true)
+        p2pSession?.setCameraEnabled(nextEnabled)
+        _state.update { st -> st.copy(activeCall = st.activeCall?.copy(isCameraEnabled = nextEnabled)) }
     }
 
     fun flipCamera() {
+        p2pSession?.switchCamera()
         _state.update { st -> st.copy(activeCall = st.activeCall?.copy(isFrontCamera = !st.activeCall.isFrontCamera)) }
     }
 
@@ -375,6 +391,7 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
         val cur = _state.value.activeCall ?: return
         if (cur.callType == CallType.VIDEO) return
         audioRouter.applyRoute(AudioRoute.SPEAKER)
+        p2pSession?.upgradeToVideo()
         _state.update { st ->
             st.copy(
                 activeCall = st.activeCall?.copy(
@@ -402,6 +419,7 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
     private fun startP2p(session: ActiveCallSession) {
         p2pSession?.close()
         val uid = activeUserId ?: return
+        _state.update { it.copy(hasRemoteVideo = false) }
         p2pSession = WebRtcP2pSession(
             context = getApplication(),
             callId = session.callId,
@@ -410,6 +428,12 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
             localUserId = uid,
             onNetworkQuality = { q ->
                 _state.update { st -> st.copy(activeCall = st.activeCall?.copy(networkQuality = q)) }
+            },
+            isVideo = session.callType == CallType.VIDEO,
+            isCaller = session.isOutgoing,
+            deviceId = callsRepo.deviceId,
+            onRemoteVideoTrackReady = { active ->
+                _state.update { it.copy(hasRemoteVideo = active) }
             }
         ).also { it.startSignalingListeners() }
     }
@@ -584,6 +608,7 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
         activeCallDocListener = null
         p2pSession?.close()
         p2pSession = null
+        _state.update { it.copy(hasRemoteVideo = false) }
         tones.stop()
         audioRouter.reset()
     }

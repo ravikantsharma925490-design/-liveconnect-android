@@ -1,5 +1,5 @@
-const CACHE_NAME = 'liveconnect-v2';
-const PRECACHE_ASSETS = ['/manifest.json', '/icon.svg'];
+const CACHE_NAME = 'liveconnect-v3';
+const PRECACHE_ASSETS = ['/manifest.json', '/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png'];
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

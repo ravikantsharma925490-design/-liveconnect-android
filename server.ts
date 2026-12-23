@@ -8,6 +8,7 @@ import { socialChatRouter } from './server/routes/socialChatRoutes';
 import { featuresRouter } from './server/routes/featuresRoutes';
 import { adminRouter } from './server/routes/adminRoutes';
 import { parityRouter } from './server/routes/parityRoutes';
+import { hydrateFromFirestoreIfEmpty } from './server/firestoreBridge';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -20,6 +21,8 @@ app.use(
     credentials: true
   })
 );
+app.use('/api/media/upload', express.json({ limit: '72mb' }));
+app.use('/api/media/upload', express.raw({ type: ['application/octet-stream', 'image/*', 'video/*', 'audio/*'], limit: '52mb' }));
 app.use(express.json({ limit: '15mb' }));
 
 // Digital Asset Links for Android App Links & Passkeys
@@ -131,6 +134,7 @@ app.use('/api/admin', adminRouter);
 app.use('/api', parityRouter);
 
 async function startServer() {
+  void hydrateFromFirestoreIfEmpty();
   const distDir = path.join(process.cwd(), 'dist');
   const distIndex = path.join(distDir, 'index.html');
   const isBundledEntry = process.argv[1]?.endsWith('server.cjs') ?? false;

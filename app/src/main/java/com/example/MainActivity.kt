@@ -364,7 +364,11 @@ class MainActivity : ComponentActivity() {
                                         onToggleMute = callsVm::toggleMute,
                                         onToggleCamera = callsVm::toggleCamera,
                                         onFlipCamera = callsVm::flipCamera,
-                                        onEndCall = callsVm::cancelOrEndActiveCall
+                                        onEndCall = callsVm::cancelOrEndActiveCall,
+                                        eglContext = callsVm.getEglContext(),
+                                        hasRemoteVideo = callsState.hasRemoteVideo,
+                                        onAttachLocalSink = callsVm::attachLocalVideoSink,
+                                        onAttachRemoteSink = callsVm::attachRemoteVideoSink
                                     )
                                 } else {
                                     AudioCallScreen(

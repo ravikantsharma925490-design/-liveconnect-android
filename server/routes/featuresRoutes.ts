@@ -1,6 +1,11 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import {
+  generateRegistrationOptions,
+  verifyRegistrationResponse,
+  type AuthenticatorTransportFuture
+} from '@simplewebauthn/server';
+import {
   db,
   findMatchedBannedWords,
   generateId,
@@ -10,6 +15,7 @@ import {
   recordActivityEvent,
   verifyPassword
 } from '../db';
+import { resolveWebAuthnContext } from '../webauthn';
 import { createNotificationRecord, nowIso, requireAuth, type AuthedRequest } from '../middleware';
 import { verifyTotp } from './authRoutes';
 
@@ -452,6 +458,89 @@ featuresRouter.delete('/notifications/:id', requireAuth, (req: AuthedRequest, re
   res.json({ ok: true });
 });
 
+function readNotificationPreferences(userId: string) {
+  const row = db
+    .prepare(
+      'SELECT messages, calls, follows, families, announcements, sound_enabled, updated_at FROM notification_preferences WHERE user_id = ? LIMIT 1'
+    )
+    .get(userId) as
+    | {
+        messages: number;
+        calls: number;
+        follows: number;
+        families: number;
+        announcements: number;
+        sound_enabled: number;
+        updated_at: string;
+      }
+    | undefined;
+  if (!row) {
+    return {
+      messages: true,
+      calls: true,
+      follows: true,
+      families: true,
+      announcements: true,
+      soundEnabled: true,
+      updatedAt: null
+    };
+  }
+  return {
+    messages: Boolean(row.messages),
+    calls: Boolean(row.calls),
+    follows: Boolean(row.follows),
+    families: Boolean(row.families),
+    announcements: Boolean(row.announcements),
+    soundEnabled: Boolean(row.sound_enabled),
+    updatedAt: row.updated_at
+  };
+}
+
+featuresRouter.get('/notifications/preferences', requireAuth, (req: AuthedRequest, res) => {
+  const preferences = readNotificationPreferences(req.authUser!.id);
+  res.json({ ok: true, preferences });
+});
+
+const upsertNotificationPrefsHandler = (req: AuthedRequest, res: any) => {
+  const me = req.authUser!.id;
+  const current = readNotificationPreferences(me);
+  const body = req.body || {};
+  const next = {
+    messages: body.messages !== undefined ? Boolean(body.messages) : current.messages,
+    calls: body.calls !== undefined ? Boolean(body.calls) : current.calls,
+    follows: body.follows !== undefined ? Boolean(body.follows) : current.follows,
+    families: body.families !== undefined ? Boolean(body.families) : current.families,
+    announcements: body.announcements !== undefined ? Boolean(body.announcements) : current.announcements,
+    soundEnabled: body.soundEnabled !== undefined ? Boolean(body.soundEnabled) : current.soundEnabled
+  };
+  const now = nowIso();
+  db.prepare(
+    `INSERT INTO notification_preferences (user_id, messages, calls, follows, families, announcements, sound_enabled, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       messages = excluded.messages,
+       calls = excluded.calls,
+       follows = excluded.follows,
+       families = excluded.families,
+       announcements = excluded.announcements,
+       sound_enabled = excluded.sound_enabled,
+       updated_at = excluded.updated_at`
+  ).run(
+    me,
+    next.messages ? 1 : 0,
+    next.calls ? 1 : 0,
+    next.follows ? 1 : 0,
+    next.families ? 1 : 0,
+    next.announcements ? 1 : 0,
+    next.soundEnabled ? 1 : 0,
+    now
+  );
+  res.json({ ok: true, preferences: { ...next, updatedAt: now } });
+};
+
+featuresRouter.put('/notifications/preferences', requireAuth, upsertNotificationPrefsHandler);
+featuresRouter.patch('/notifications/preferences', requireAuth, upsertNotificationPrefsHandler);
+
 // ---------- SECURITY & SETTINGS ----------
 
 featuresRouter.get('/security/state', requireAuth, (req: AuthedRequest, res) => {
@@ -574,16 +663,116 @@ featuresRouter.post('/security/change-password', requireAuth, (req: AuthedReques
   res.json({ ok: true });
 });
 
-featuresRouter.post('/security/passkeys/register', requireAuth, (req: AuthedRequest, res) => {
-  const me = req.authUser!.id;
-  const name = String(req.body?.name || 'Browser Passkey').trim().slice(0, 60);
-  const id = `pk_${generateId().replace(/-/g, '').slice(0, 12)}`;
-  const credId = crypto.randomBytes(16).toString('base64url');
+featuresRouter.post('/security/passkeys/register/options', requireAuth, async (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const prof = getProfileById(user.id);
+  const { rpName, rpID } = resolveWebAuthnContext(req);
+
+  const existing = db
+    .prepare('SELECT credential_id, transports FROM passkeys WHERE user_id = ?')
+    .all(user.id) as Array<{ credential_id: string; transports: string | null }>;
+
+  const excludeCredentials = existing.map((row) => {
+    let transports: AuthenticatorTransportFuture[] | undefined;
+    try {
+      if (row.transports) {
+        const parsed = JSON.parse(row.transports);
+        if (Array.isArray(parsed)) transports = parsed;
+      }
+    } catch {}
+    return { id: row.credential_id, transports };
+  });
+
+  const options = await generateRegistrationOptions({
+    rpName,
+    rpID,
+    userName: prof?.username || user.email,
+    userDisplayName: prof?.display_name || prof?.username || user.email,
+    userID: new Uint8Array(Buffer.from(user.id, 'utf8')),
+    attestationType: 'none',
+    authenticatorSelection: {
+      residentKey: 'preferred',
+      userVerification: 'preferred'
+    },
+    excludeCredentials
+  });
+
+  const challengeId = `wac_${generateId().replace(/-/g, '')}`;
+  const now = nowIso();
+  const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
   db.prepare(
-    `INSERT INTO passkeys (id, user_id, credential_id, public_key, counter, transports, name, created_at)
-     VALUES (?, ?, ?, ?, 0, 'internal', ?, ?)`
-  ).run(id, me, credId, crypto.randomBytes(32).toString('base64'), name, nowIso());
-  res.status(201).json({ ok: true, passkey: db.prepare('SELECT id, name, created_at FROM passkeys WHERE id = ?').get(id) });
+    `INSERT INTO webauthn_challenges (id, user_id, challenge, type, expires_at, created_at)
+     VALUES (?, ?, ?, 'register', ?, ?)`
+  ).run(challengeId, user.id, options.challenge, expiresAt, now);
+
+  res.json({ ok: true, challengeId, options });
+});
+
+featuresRouter.post('/security/passkeys/register', requireAuth, async (req: AuthedRequest, res) => {
+  const me = req.authUser!.id;
+  const name = String(req.body?.name || 'Passkey').trim().slice(0, 60) || 'Passkey';
+  const challengeId = String(req.body?.challengeId || '').trim();
+  const response = req.body?.response;
+
+  if (!challengeId || !response?.id) {
+    res.status(400).json({ error: 'WebAuthn challengeId and attestation response are required' });
+    return;
+  }
+
+  const chRow = db
+    .prepare("SELECT * FROM webauthn_challenges WHERE id = ? AND user_id = ? AND type = 'register' LIMIT 1")
+    .get(challengeId, me) as { id: string; challenge: string; expires_at: string } | undefined;
+
+  if (!chRow) {
+    res.status(400).json({ error: 'Invalid or already consumed WebAuthn registration challenge' });
+    return;
+  }
+  db.prepare('DELETE FROM webauthn_challenges WHERE id = ?').run(challengeId);
+
+  if (new Date(chRow.expires_at).getTime() < Date.now()) {
+    res.status(400).json({ error: 'Passkey registration challenge expired. Please try again.' });
+    return;
+  }
+
+  const { rpID, expectedOrigin } = resolveWebAuthnContext(req);
+  try {
+    const verification = await verifyRegistrationResponse({
+      response,
+      expectedChallenge: chRow.challenge,
+      expectedOrigin,
+      expectedRPID: rpID,
+      requireUserVerification: false
+    });
+
+    if (!verification.verified || !verification.registrationInfo) {
+      res.status(400).json({ error: 'Passkey cryptographic attestation verification failed' });
+      return;
+    }
+
+    const { credential } = verification.registrationInfo;
+    const id = `pk_${generateId().replace(/-/g, '').slice(0, 12)}`;
+    const pubKeyB64 = Buffer.from(credential.publicKey).toString('base64url');
+    const transportsJson = JSON.stringify(credential.transports || []);
+    const now = nowIso();
+
+    db.prepare(
+      `INSERT INTO passkeys (id, user_id, credential_id, public_key, counter, transports, name, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, me, credential.id, pubKeyB64, credential.counter, transportsJson, name, now);
+
+    db.prepare(
+      `INSERT INTO security_alerts (id, user_id, type, title, detail, created_at) VALUES (?, ?, 'passkey_added', 'Passkey Registered', ?, ?)`
+    ).run(generateId(), me, `Cryptographically verified passkey "${name}" added.`, now);
+
+    res.status(201).json({
+      ok: true,
+      passkey: db.prepare('SELECT id, name, created_at FROM passkeys WHERE id = ?').get(id)
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Unable to verify passkey attestation'
+    });
+  }
 });
 
 featuresRouter.delete('/security/passkeys/:id', requireAuth, (req: AuthedRequest, res) => {

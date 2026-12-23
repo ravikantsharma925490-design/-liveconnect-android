@@ -1,0 +1,15 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls",
+      "delegate_permission/common.get_login_creds"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.liveconnect.app",
+      "sha256_cert_fingerprints": [
+        "DA:E2:93:1F:16:F6:68:E5:5C:72:19:D5:60:8A:1F:E5:FD:99:AD:BC:BC:49:66:C6:09:1D:8B:88:60:DE:E7:C2"
+      ]
+    }
+  }
+]

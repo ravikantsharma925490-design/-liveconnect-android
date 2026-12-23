@@ -17,6 +17,15 @@ import {
   requireAuth,
   type AuthedRequest
 } from '../middleware';
+import {
+  deleteBlockMirror,
+  deleteFollowMirror,
+  deleteFollowRequestMirror,
+  extractCallerFirebaseToken,
+  mirrorBlock,
+  mirrorFollow,
+  mirrorFollowRequest
+} from '../firestoreBridge';
 
 export const socialChatRouter = Router();
 
@@ -238,6 +247,7 @@ socialChatRouter.post('/users/:id/follow', requireAuth, (req: AuthedRequest, res
     db.prepare(
       `INSERT OR REPLACE INTO follow_requests (requester_id, target_id, status, created_at) VALUES (?, ?, 'pending', ?)`
     ).run(me, targetId, now);
+    mirrorFollowRequest(me, targetId, now, extractCallerFirebaseToken(req));
     createNotificationRecord({
       userId: targetId,
       actorId: me,
@@ -255,6 +265,7 @@ socialChatRouter.post('/users/:id/follow', requireAuth, (req: AuthedRequest, res
     targetId,
     now
   );
+  mirrorFollow(me, targetId, now, extractCallerFirebaseToken(req));
   const mutual = areMutuallyFollowing(me, targetId);
   createNotificationRecord({
     userId: targetId,
@@ -274,6 +285,9 @@ socialChatRouter.delete('/users/:id/follow', requireAuth, (req: AuthedRequest, r
   const targetId = String(req.params.id);
   db.prepare('DELETE FROM follows WHERE follower_id = ? AND following_id = ?').run(me, targetId);
   db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(me, targetId);
+  const fbTok = extractCallerFirebaseToken(req);
+  deleteFollowMirror(me, targetId, fbTok);
+  deleteFollowRequestMirror(me, targetId, fbTok);
   res.json({ ok: true, status: 'none' });
 });
 
@@ -301,6 +315,9 @@ socialChatRouter.post('/follow-requests/:requesterId/accept', requireAuth, (req:
     me,
     now
   );
+  const fbTok = extractCallerFirebaseToken(req);
+  deleteFollowRequestMirror(requesterId, me, fbTok);
+  mirrorFollow(requesterId, me, now, fbTok);
   const meProf = getProfileById(me);
   createNotificationRecord({
     userId: requesterId,
@@ -317,6 +334,7 @@ socialChatRouter.post('/follow-requests/:requesterId/reject', requireAuth, (req:
   const me = req.authUser!.id;
   const requesterId = String(req.params.requesterId);
   db.prepare('DELETE FROM follow_requests WHERE requester_id = ? AND target_id = ?').run(requesterId, me);
+  deleteFollowRequestMirror(requesterId, me, extractCallerFirebaseToken(req));
   res.json({ ok: true });
 });
 
@@ -339,10 +357,11 @@ socialChatRouter.post('/blocks/:targetId', requireAuth, (req: AuthedRequest, res
     res.status(400).json({ error: 'Cannot block yourself' });
     return;
   }
+  const now = nowIso();
   db.prepare('INSERT OR IGNORE INTO blocked_users (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)').run(
     me,
     targetId,
-    nowIso()
+    now
   );
   db.prepare('DELETE FROM follows WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?)').run(
     me,
@@ -353,12 +372,20 @@ socialChatRouter.post('/blocks/:targetId', requireAuth, (req: AuthedRequest, res
   db.prepare(
     'DELETE FROM follow_requests WHERE (requester_id = ? AND target_id = ?) OR (requester_id = ? AND target_id = ?)'
   ).run(me, targetId, targetId, me);
+  const fbTok = extractCallerFirebaseToken(req);
+  mirrorBlock(me, targetId, now, fbTok);
+  deleteFollowMirror(me, targetId, fbTok);
+  deleteFollowMirror(targetId, me, fbTok);
+  deleteFollowRequestMirror(me, targetId, fbTok);
+  deleteFollowRequestMirror(targetId, me, fbTok);
   res.json({ ok: true });
 });
 
 socialChatRouter.delete('/blocks/:targetId', requireAuth, (req: AuthedRequest, res) => {
   const me = req.authUser!.id;
-  db.prepare('DELETE FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?').run(me, String(req.params.targetId));
+  const targetId = String(req.params.targetId);
+  db.prepare('DELETE FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?').run(me, targetId);
+  deleteBlockMirror(me, targetId, extractCallerFirebaseToken(req));
   res.json({ ok: true });
 });
 

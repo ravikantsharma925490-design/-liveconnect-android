@@ -450,6 +450,17 @@ db.exec(`
     updated_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS notification_preferences (
+    user_id TEXT PRIMARY KEY,
+    messages INTEGER NOT NULL DEFAULT 1,
+    calls INTEGER NOT NULL DEFAULT 1,
+    follows INTEGER NOT NULL DEFAULT 1,
+    families INTEGER NOT NULL DEFAULT 1,
+    announcements INTEGER NOT NULL DEFAULT 1,
+    sound_enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS banned_words (
     id TEXT PRIMARY KEY,
     word TEXT NOT NULL,
@@ -782,6 +793,13 @@ ensureColumn('sessions', 'ip', 'TEXT');
 ensureColumn('sessions', 'city', 'TEXT');
 ensureColumn('sessions', 'last_active_at', 'TEXT');
 ensureColumn('user_otps', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('user_otps', 'token', 'TEXT');
+
+ensureColumn('media_files', 'cloudinary_public_id', 'TEXT');
+ensureColumn('media_files', 'b2_file_id', 'TEXT');
+ensureColumn('media_files', 'b2_file_name', 'TEXT');
+ensureColumn('media_files', 'remote_url', 'TEXT');
+ensureColumn('media_files', 'category', 'TEXT');
 
 ensureColumn('user_reports', 'family_id', 'TEXT');
 ensureColumn('user_reports', 'family_name', 'TEXT');
@@ -791,6 +809,11 @@ ensureColumn('user_reports', 'reported_message_media_url', 'TEXT');
 ensureColumn('user_reports', 'target_type', "TEXT NOT NULL DEFAULT 'user'");
 
 db.exec(`
+  CREATE TABLE IF NOT EXISTS email_daily_quota (
+    date_key TEXT PRIMARY KEY,
+    count INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS idx_user_otps_token ON user_otps(token);
   CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
   CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
   CREATE INDEX IF NOT EXISTS idx_users_admin_role ON users(admin_role);

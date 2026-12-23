@@ -118,6 +118,7 @@ dependencies {
   implementation(libs.zxing.core)
   implementation(libs.androidsvg)
   implementation(libs.play.services.ads)
+  implementation(libs.webrtc.sdk)
   // implementation(libs.firebase.appcheck.recaptcha)
   // implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)

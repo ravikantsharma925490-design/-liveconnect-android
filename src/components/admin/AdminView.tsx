@@ -25,12 +25,16 @@ import {
   AdminAuditLogsTab,
   AdminFamiliesTab,
   AdminProblemReportsTab,
-  AdminSocialHandlesEditor
+  AdminRolesTab,
+  AdminSocialHandlesEditor,
+  AdminUserInspectorDrawer
 } from './AdminExtraTabs';
+import { UserCog, Pencil } from 'lucide-react';
 
 type AdminTab =
   | 'dashboard'
   | 'users'
+  | 'roles'
   | 'reports'
   | 'appeals'
   | 'verifications'
@@ -73,14 +77,23 @@ export function AdminView({ onExitAdmin }: { onExitAdmin: () => void }) {
   const [tickets, setTickets] = useState<Array<Record<string, any>>>([]);
   const [problemReports, setProblemReports] = useState<Array<Record<string, any>>>([]);
   const [auditLogs, setAuditLogs] = useState<Array<Record<string, any>>>([]);
+  const [rolesList, setRolesList] = useState<Array<Record<string, any>>>([]);
+  const [inspectUserId, setInspectUserId] = useState<string | null>(null);
   const [words, setWords] = useState<Array<Record<string, any>>>([]);
+  const [editingWord, setEditingWord] = useState<{ id: string; word: string; matchMode: string; action: string } | null>(null);
   const [adminSettings, setAdminSettings] = useState<{
     maintenanceMode: boolean;
     officialChatModeratorsEnabled: boolean;
+    warningThreshold: number;
+    warningAutoAction: 'restrict' | 'suspend' | 'permanent_ban';
+    warningSuspendDays: number;
     socialHandles: Array<{ platform: string; handle: string; url: string }>;
   }>({
     maintenanceMode: false,
     officialChatModeratorsEnabled: false,
+    warningThreshold: 3,
+    warningAutoAction: 'suspend',
+    warningSuspendDays: 7,
     socialHandles: []
   });
 
@@ -88,6 +101,8 @@ export function AdminView({ onExitAdmin }: { onExitAdmin: () => void }) {
   const [broadcastBody, setBroadcastBody] = useState('');
   const [officialText, setOfficialText] = useState('');
   const [newWord, setNewWord] = useState('');
+  const [newWordMode, setNewWordMode] = useState<'substring' | 'exact'>('substring');
+  const [newWordAction, setNewWordAction] = useState<'block' | 'flag'>('block');
   const [ticketReplyMap, setTicketReplyMap] = useState<Record<string, string>>({});
 
   const loadAuthState = async () => {
@@ -116,6 +131,9 @@ export function AdminView({ onExitAdmin }: { onExitAdmin: () => void }) {
       } else if (currentTab === 'users') {
         const res = await apiRequest<{ users: Array<Record<string, any>> }>('/api/admin/users', { includeAdminPin: true });
         setUsers(res.users || []);
+      } else if (currentTab === 'roles') {
+        const res = await apiRequest<{ roles: Array<Record<string, any>> }>('/api/admin/roles', { includeAdminPin: true });
+        setRolesList(res.roles || []);
       } else if (currentTab === 'reports') {
         const res = await apiRequest<{ reports: Array<Record<string, any>> }>('/api/admin/reports', { includeAdminPin: true });
         setReports(res.reports || []);
@@ -145,6 +163,9 @@ export function AdminView({ onExitAdmin }: { onExitAdmin: () => void }) {
         setAdminSettings({
           maintenanceMode: Boolean(res.settings?.maintenanceMode),
           officialChatModeratorsEnabled: Boolean(res.settings?.officialChatModeratorsEnabled),
+          warningThreshold: Number(res.settings?.warningThreshold || 3),
+          warningAutoAction: (res.settings?.warningAutoAction || 'suspend') as 'restrict' | 'suspend' | 'permanent_ban',
+          warningSuspendDays: Number(res.settings?.warningSuspendDays || 7),
           socialHandles: res.settings?.socialHandles || []
         });
       }
@@ -303,6 +324,7 @@ export function AdminView({ onExitAdmin }: { onExitAdmin: () => void }) {
         {[
           { id: 'dashboard', label: 'Dashboard', icon: BarChart3, show: authState.permissions.dashboard },
           { id: 'users', label: 'Users', icon: Users, show: authState.permissions.users },
+          { id: 'roles', label: 'Roles', icon: UserCog, show: authState.permissions.roles },
           { id: 'reports', label: 'Reports', icon: Flag, show: authState.permissions.reports },
           { id: 'appeals', label: 'Appeals', icon: Scale, show: authState.permissions.appeals },
           { id: 'verifications', label: 'Verifications', icon: BadgeCheck, show: authState.permissions.verifications },
@@ -350,10 +372,19 @@ export function AdminView({ onExitAdmin }: { onExitAdmin: () => void }) {
               <div key={u.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 p-3 text-xs">
                 <div>
                   <div className="font-bold text-white">{u.display_name || u.email} (@{u.username})</div>
-                  <div className="text-slate-400">{u.email} · Status: <strong>{u.status}</strong> · Strikes: {u.strike_count}</div>
+                  <div className="text-slate-400">
+                    {u.email} · Status: <strong>{u.status}</strong> · Strikes: {u.strike_count} · Phone: {u.phoneMasked || 'none'}
+                  </div>
                 </div>
-                <div className="flex gap-1.5">
-                  {['warn', 'restrict', 'suspend', 'restore'].map((act) => (
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setInspectUserId(u.id)}
+                    className="rounded-lg border border-blue-500/40 bg-blue-950/30 px-2.5 py-1 font-semibold text-blue-300 hover:bg-blue-950/60"
+                  >
+                    Inspect
+                  </button>
+                  {['warn', 'restrict', 'suspend', 'permanent_ban', 'restore'].map((act) => (
                     <button
                       key={act}
                       type="button"
@@ -365,9 +396,13 @@ export function AdminView({ onExitAdmin }: { onExitAdmin: () => void }) {
                         });
                         loadTabData('users');
                       }}
-                      className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 font-semibold capitalize text-slate-200 hover:bg-slate-800"
+                      className={`rounded-lg border px-2.5 py-1 font-semibold capitalize ${
+                        act === 'permanent_ban'
+                          ? 'border-red-500/40 bg-red-950/30 text-red-200 hover:bg-red-950/60'
+                          : 'border-slate-700 bg-slate-950 text-slate-200 hover:bg-slate-800'
+                      }`}
                     >
-                      {act}
+                      {act.replace('_', ' ')}
                     </button>
                   ))}
                 </div>
@@ -375,6 +410,8 @@ export function AdminView({ onExitAdmin }: { onExitAdmin: () => void }) {
             ))}
           </div>
         )}
+
+        {tab === 'roles' && <AdminRolesTab roles={rolesList} onReload={() => loadTabData('roles')} />}
 
         {tab === 'reports' && (
           <div className="space-y-2.5">
@@ -463,16 +500,85 @@ export function AdminView({ onExitAdmin }: { onExitAdmin: () => void }) {
         )}
 
         {tab === 'bannedWords' && (
-          <div className="space-y-3">
-            <form onSubmit={async (e) => { e.preventDefault(); await apiRequest('/api/admin/banned-words', { method: 'POST', includeAdminPin: true, body: { word: newWord } }); setNewWord(''); loadTabData('bannedWords'); }} className="flex gap-2">
-              <input value={newWord} onChange={(e) => setNewWord(e.target.value)} placeholder="Add blocked term..." className="flex-1 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white" />
-              <button type="submit" className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white">Add</button>
+          <div className="space-y-3 text-xs">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!newWord.trim()) return;
+                await apiRequest('/api/admin/banned-words', {
+                  method: 'POST',
+                  includeAdminPin: true,
+                  body: { word: newWord, matchMode: newWordMode, action: newWordAction }
+                });
+                setNewWord('');
+                loadTabData('bannedWords');
+              }}
+              className="grid gap-2 sm:grid-cols-[1fr_130px_110px_auto]"
+            >
+              <input value={newWord} onChange={(e) => setNewWord(e.target.value)} placeholder="Add blocked or flagged term..." className="rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-white" />
+              <select value={newWordMode} onChange={(e) => setNewWordMode(e.target.value as any)} className="rounded-xl border border-slate-800 bg-slate-900 px-2.5 py-2 text-white">
+                <option value="substring">Substring</option>
+                <option value="exact">Exact</option>
+              </select>
+              <select value={newWordAction} onChange={(e) => setNewWordAction(e.target.value as any)} className="rounded-xl border border-slate-800 bg-slate-900 px-2.5 py-2 text-white">
+                <option value="block">Block</option>
+                <option value="flag">Flag</option>
+              </select>
+              <button type="submit" className="rounded-xl bg-blue-600 px-4 py-2 font-semibold text-white">Add</button>
             </form>
+
+            {editingWord && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await apiRequest(`/api/admin/banned-words/${editingWord.id}`, {
+                    method: 'PUT',
+                    includeAdminPin: true,
+                    body: { word: editingWord.word, matchMode: editingWord.matchMode, action: editingWord.action }
+                  });
+                  setEditingWord(null);
+                  loadTabData('bannedWords');
+                }}
+                className="grid gap-2 rounded-xl border border-blue-500/40 bg-blue-950/20 p-3 sm:grid-cols-[1fr_130px_110px_auto_auto]"
+              >
+                <input value={editingWord.word} onChange={(e) => setEditingWord({ ...editingWord, word: e.target.value })} className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white" />
+                <select value={editingWord.matchMode} onChange={(e) => setEditingWord({ ...editingWord, matchMode: e.target.value })} className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-white">
+                  <option value="substring">Substring</option>
+                  <option value="exact">Exact</option>
+                </select>
+                <select value={editingWord.action} onChange={(e) => setEditingWord({ ...editingWord, action: e.target.value })} className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-white">
+                  <option value="block">Block</option>
+                  <option value="flag">Flag</option>
+                </select>
+                <button type="submit" className="rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white">Save</button>
+                <button type="button" onClick={() => setEditingWord(null)} className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300">Cancel</button>
+              </form>
+            )}
+
             <div className="flex flex-wrap gap-2">
               {words.map((w) => (
-                <span key={w.id} className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1 text-xs">
-                  {w.word}
-                  <button type="button" onClick={async () => { await apiRequest(`/api/admin/banned-words/${w.id}`, { method: 'DELETE', includeAdminPin: true }); loadTabData('bannedWords'); }} className="text-red-400">×</button>
+                <span key={w.id} className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs">
+                  <span className="font-semibold text-white">{w.word}</span>
+                  <span className="text-[10px] uppercase text-slate-400">{w.match_mode} · {w.action}</span>
+                  <button
+                    type="button"
+                    aria-label={`Edit ${w.word}`}
+                    onClick={() => setEditingWord({ id: w.id, word: w.word, matchMode: w.match_mode || 'substring', action: w.action || 'block' })}
+                    className="text-blue-400 hover:text-blue-300"
+                  >
+                    <Pencil size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${w.word}`}
+                    onClick={async () => {
+                      await apiRequest(`/api/admin/banned-words/${w.id}`, { method: 'DELETE', includeAdminPin: true });
+                      loadTabData('bannedWords');
+                    }}
+                    className="text-red-400"
+                  >
+                    ×
+                  </button>
                 </span>
               ))}
             </div>
@@ -483,12 +589,92 @@ export function AdminView({ onExitAdmin }: { onExitAdmin: () => void }) {
           <div className="space-y-3 text-xs">
             <label className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900 p-4">
               <span className="font-semibold text-white">Maintenance Mode</span>
-              <input type="checkbox" checked={adminSettings.maintenanceMode} onChange={async (e) => { const val = e.target.checked; await apiRequest('/api/admin/settings', { method: 'PATCH', includeAdminPin: true, body: { maintenanceMode: val } }); setAdminSettings((s) => ({ ...s, maintenanceMode: val })); }} />
+              <input
+                type="checkbox"
+                checked={adminSettings.maintenanceMode}
+                onChange={async (e) => {
+                  const val = e.target.checked;
+                  await apiRequest('/api/admin/settings', { method: 'PATCH', includeAdminPin: true, body: { maintenanceMode: val } });
+                  setAdminSettings((s) => ({ ...s, maintenanceMode: val }));
+                }}
+              />
             </label>
             <label className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900 p-4">
               <span className="font-semibold text-white">Allow Moderators to Post in Official Chat</span>
-              <input type="checkbox" checked={adminSettings.officialChatModeratorsEnabled} onChange={async (e) => { const val = e.target.checked; await apiRequest('/api/admin/settings', { method: 'PATCH', includeAdminPin: true, body: { officialChatModeratorsEnabled: val } }); setAdminSettings((s) => ({ ...s, officialChatModeratorsEnabled: val })); }} />
+              <input
+                type="checkbox"
+                checked={adminSettings.officialChatModeratorsEnabled}
+                onChange={async (e) => {
+                  const val = e.target.checked;
+                  await apiRequest('/api/admin/settings', {
+                    method: 'PATCH',
+                    includeAdminPin: true,
+                    body: { officialChatModeratorsEnabled: val }
+                  });
+                  setAdminSettings((s) => ({ ...s, officialChatModeratorsEnabled: val }));
+                }}
+              />
             </label>
+
+            <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
+              <div className="font-bold text-white">Strike Threshold Auto-Escalation</div>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <label className="space-y-1">
+                  <span className="text-slate-400">Warning Threshold</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={adminSettings.warningThreshold}
+                    onChange={(e) => setAdminSettings((s) => ({ ...s, warningThreshold: Number(e.target.value) || 3 }))}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">Auto Action</span>
+                  <select
+                    value={adminSettings.warningAutoAction}
+                    onChange={(e) =>
+                      setAdminSettings((s) => ({ ...s, warningAutoAction: e.target.value as 'restrict' | 'suspend' | 'permanent_ban' }))
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                  >
+                    <option value="restrict">Restrict</option>
+                    <option value="suspend">Suspend</option>
+                    <option value="permanent_ban">Permanent Ban</option>
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">Suspend Days</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={365}
+                    value={adminSettings.warningSuspendDays}
+                    onChange={(e) => setAdminSettings((s) => ({ ...s, warningSuspendDays: Number(e.target.value) || 7 }))}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                  />
+                </label>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  await apiRequest('/api/admin/settings', {
+                    method: 'PATCH',
+                    includeAdminPin: true,
+                    body: {
+                      warningThreshold: adminSettings.warningThreshold,
+                      warningAutoAction: adminSettings.warningAutoAction,
+                      warningSuspendDays: adminSettings.warningSuspendDays
+                    }
+                  });
+                }}
+                className="rounded-lg bg-blue-600 px-3.5 py-1.5 font-semibold text-white"
+              >
+                Save Escalation Rules
+              </button>
+            </div>
+
             <AdminSocialHandlesEditor
               handles={adminSettings.socialHandles}
               onSave={async (next) => {
@@ -499,6 +685,13 @@ export function AdminView({ onExitAdmin }: { onExitAdmin: () => void }) {
           </div>
         )}
       </div>
+
+      <AdminUserInspectorDrawer
+        userId={inspectUserId}
+        isSuperAdmin={authState.role === 'super_admin'}
+        onClose={() => setInspectUserId(null)}
+        onChanged={() => loadTabData('users')}
+      />
     </div>
   );
 }

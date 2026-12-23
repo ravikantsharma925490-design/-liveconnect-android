@@ -1,6 +1,11 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  color-scheme: light;
+}
+
+.dark {
   color-scheme: dark;
 }
 
@@ -37,6 +42,9 @@ body {
   height: 6px;
 }
 .lc-scroll::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.28);
+  background: rgba(115, 115, 115, 0.28);
   border-radius: 9999px;
+}
+.dark .lc-scroll::-webkit-scrollbar-thumb {
+  background: rgba(163, 163, 163, 0.25);
 }

@@ -7,6 +7,7 @@ import {
   resolveEffectiveAdminRole,
   SUPER_ADMIN_EMAIL,
   updateSessionLastActive,
+  verifySignedSessionToken,
   type AdminPanelRole,
   type DbUserRow
 } from './db';
@@ -51,6 +52,26 @@ export function resolveSessionFromRequest(req: Request): { user: DbUserRow; toke
 export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const resolved = resolveSessionFromRequest(req);
   if (!resolved) {
+    const token = extractBearerToken(req);
+    if (token) {
+      const parsed = verifySignedSessionToken(token);
+      if (parsed?.uid) {
+        const uRow = db
+          .prepare('SELECT force_logout_after FROM users WHERE id = ? LIMIT 1')
+          .get(parsed.uid) as { force_logout_after?: string | null } | undefined;
+        if (uRow?.force_logout_after) {
+          const cutoffMs = Date.parse(uRow.force_logout_after);
+          if (Number.isFinite(cutoffMs) && parsed.iat * 1000 < cutoffMs - 2000) {
+            res.status(401).json({
+              error: 'Session terminated by administrator. Please sign in again.',
+              code: 'FORCE_LOGOUT',
+              forceLogout: true
+            });
+            return;
+          }
+        }
+      }
+    }
     res.status(401).json({ error: 'Authentication required' });
     return;
   }

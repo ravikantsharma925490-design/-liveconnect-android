@@ -1,6 +1,11 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import {
+  generateAuthenticationOptions,
+  verifyAuthenticationResponse,
+  type AuthenticatorTransportFuture
+} from '@simplewebauthn/server';
+import {
   createSessionForUser,
   db,
   deleteAccountCompletely,
@@ -8,19 +13,24 @@ import {
   findPermanentBanByIdentifier,
   findUserByEmail,
   findUserById,
-  formatAuthUser,
-  formatProfile,
   generateId,
   getProfileById,
   getProfileByUsername,
   hashPassword,
   recordActivityEvent,
-  resolveEffectiveAdminRole,
   SUPER_ADMIN_EMAIL,
   upsertProfile,
   verifyPassword,
   type DbUserRow
 } from '../db';
+import {
+  buildOtpEmailHtml,
+  buildPasswordResetEmailHtml,
+  isSmtpConfigured,
+  resolvePublicBaseUrl,
+  sendTransactionalEmail
+} from '../email';
+import { resolveWebAuthnContext } from '../webauthn';
 import { buildUserBundle, cleanUsername, nowIso, requireAuth, type AuthedRequest } from '../middleware';
 
 export const authRouter = Router();
@@ -81,7 +91,7 @@ authRouter.post('/check-username', (req, res) => {
   res.json({ available: false, username: cleaned, suggestion });
 });
 
-authRouter.post('/signup/request-otp', (req, res) => {
+authRouter.post('/signup/request-otp', async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const username = cleanUsername(String(req.body?.username || ''));
   const phone = String(req.body?.phoneNumber || '').replace(/\s+/g, '').trim();
@@ -115,30 +125,77 @@ authRouter.post('/signup/request-otp', (req, res) => {
   }
 
   const otpCode = String(crypto.randomInt(100000, 999999));
+  const verifyToken = crypto.randomBytes(24).toString('hex');
   const otpId = generateId();
   const now = nowIso();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
-  db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?)').run(email);
+  db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(email, 'signup');
   db.prepare(
-    `INSERT INTO user_otps (id, email, otp_code, type, verified, expires_at, created_at)
-     VALUES (?, ?, ?, 'signup', 0, ?, ?)`
-  ).run(otpId, email, otpCode, expiresAt, now);
+    `INSERT INTO user_otps (id, email, otp_code, token, type, verified, expires_at, created_at)
+     VALUES (?, ?, ?, ?, 'signup', 0, ?, ?)`
+  ).run(otpId, email, otpCode, verifyToken, expiresAt, now);
 
-  const smtpConfigured = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
-  res.json({
-    ok: true,
-    email,
-    expiresInMinutes: 10,
-    delivery: smtpConfigured ? 'smtp' : 'in_app_preview',
-    // When SMTP credentials aren't configured in Render env, expose otpPreview so 6-digit OTP verification stays functional
-    otpPreview: smtpConfigured ? undefined : otpCode
+  const baseUrl = resolvePublicBaseUrl(req);
+  const verificationLink = `${baseUrl}/?signup_verify_token=${encodeURIComponent(verifyToken)}&email=${encodeURIComponent(email)}`;
+  const isProd = process.env.NODE_ENV === 'production';
+
+  const mailRes = await sendTransactionalEmail({
+    to: email,
+    subject: 'LiveConnect 6-Digit Email Verification Code',
+    text: `Your LiveConnect verification code is ${otpCode} (expires in 10 minutes). Or verify at: ${verificationLink}`,
+    html: buildOtpEmailHtml(otpCode, 10, verificationLink),
+    countsTowardOtpQuota: true
+  });
+
+  if (mailRes.ok) {
+    res.json({
+      ok: true,
+      email,
+      expiresInMinutes: 10,
+      delivery: 'smtp'
+    });
+    return;
+  }
+
+  if (mailRes.reason === 'quota_exceeded') {
+    res.json({
+      ok: true,
+      email,
+      expiresInMinutes: 10,
+      delivery: 'verification_link',
+      verificationLink,
+      message: 'Daily SMTP OTP quota reached — use the verification link to complete signup.'
+    });
+    return;
+  }
+
+  if (mailRes.reason === 'smtp_unconfigured') {
+    if (isProd) {
+      res.status(503).json({
+        error: 'Email service (SMTP) is not configured on this server. Set SMTP_HOST, SMTP_USER, and SMTP_PASS.'
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      email,
+      expiresInMinutes: 10,
+      delivery: 'in_app_preview',
+      otpPreview: otpCode
+    });
+    return;
+  }
+
+  res.status(502).json({
+    error: `Unable to send verification email: ${mailRes.error || 'SMTP delivery failed'}`
   });
 });
 
 authRouter.post('/signup/verify-otp', (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const otpCode = String(req.body?.otpCode || '').trim();
+  const verifyToken = String(req.body?.verifyToken || '').trim();
   const password = String(req.body?.password || '');
   const username = cleanUsername(String(req.body?.username || ''));
   const displayName = String(req.body?.displayName || username).trim().slice(0, 80);
@@ -146,23 +203,29 @@ authRouter.post('/signup/verify-otp', (req, res) => {
   const age = Math.max(18, Number(req.body?.age || 18));
   const country = String(req.body?.country || 'India').trim().slice(0, 64);
 
-  if (!email || !otpCode || password.length < 6 || username.length < 3) {
-    res.status(400).json({ error: 'Complete email, 6-digit OTP, password (6+ chars), and username' });
+  if (!email || (!otpCode && !verifyToken) || password.length < 6 || username.length < 3) {
+    res.status(400).json({ error: 'Complete email, verification code or link token, password (6+ chars), and username' });
     return;
   }
 
-  const otpRow = db
-    .prepare(
-      `SELECT * FROM user_otps WHERE LOWER(email) = LOWER(?) AND otp_code = ? ORDER BY created_at DESC LIMIT 1`
-    )
-    .get(email, otpCode) as { id: string; expires_at: string } | undefined;
+  const otpRow = (verifyToken
+    ? db
+        .prepare(
+          `SELECT * FROM user_otps WHERE LOWER(email) = LOWER(?) AND token = ? AND type = 'signup' ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(email, verifyToken)
+    : db
+        .prepare(
+          `SELECT * FROM user_otps WHERE LOWER(email) = LOWER(?) AND otp_code = ? AND type = 'signup' ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(email, otpCode)) as { id: string; expires_at: string } | undefined;
 
   if (!otpRow) {
-    res.status(400).json({ error: 'Invalid 6-digit OTP code' });
+    res.status(400).json({ error: 'Invalid verification code or verification link' });
     return;
   }
   if (new Date(otpRow.expires_at).getTime() < Date.now()) {
-    res.status(400).json({ error: 'This 6-digit OTP has expired. Request a new code.' });
+    res.status(400).json({ error: 'This verification code has expired. Request a new code.' });
     return;
   }
 
@@ -386,25 +449,285 @@ authRouter.post('/firebase-sync', (req, res) => {
   });
 });
 
-authRouter.post('/forgot-password', (req, res) => {
+authRouter.post('/forgot-password', async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
-  if (!email) {
-    res.status(400).json({ error: 'Email is required' });
+  if (!email || !email.includes('@')) {
+    res.status(400).json({ error: 'Valid email is required' });
     return;
   }
   const user = findUserByEmail(email);
+  const isProd = process.env.NODE_ENV === 'production';
+  const smtpReady = isSmtpConfigured();
+
+  let otpPreview: string | undefined;
+  let delivery: 'smtp' | 'reset_link_fallback' | 'in_app_preview' | 'none' = 'none';
+  let resetLinkFallback: string | undefined;
+
   if (user) {
     const code = String(crypto.randomInt(100000, 999999));
+    const resetToken = crypto.randomBytes(24).toString('hex');
     db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(email, 'reset');
     db.prepare(
-      `INSERT INTO user_otps (id, email, otp_code, type, verified, expires_at, created_at)
-       VALUES (?, ?, ?, 'reset', 0, ?, ?)`
-    ).run(generateId(), email, code, new Date(Date.now() + 15 * 60 * 1000).toISOString(), nowIso());
+      `INSERT INTO user_otps (id, email, otp_code, token, type, verified, expires_at, created_at)
+       VALUES (?, ?, ?, ?, 'reset', 0, ?, ?)`
+    ).run(generateId(), email, code, resetToken, new Date(Date.now() + 15 * 60 * 1000).toISOString(), nowIso());
+
+    const baseUrl = resolvePublicBaseUrl(req);
+    const resetUrl = `${baseUrl}/?reset_token=${encodeURIComponent(resetToken)}&email=${encodeURIComponent(email)}`;
+    const mailRes = await sendTransactionalEmail({
+      to: email,
+      subject: 'LiveConnect Password Reset Instructions',
+      text: `Your LiveConnect password reset code is ${code} (expires in 15 minutes). Reset link: ${resetUrl}`,
+      html: buildPasswordResetEmailHtml(code, resetUrl, 15),
+      countsTowardOtpQuota: true
+    });
+
+    if (mailRes.ok) {
+      delivery = 'smtp';
+    } else if (mailRes.reason === 'quota_exceeded') {
+      delivery = 'reset_link_fallback';
+      resetLinkFallback = resetUrl;
+    } else if (mailRes.reason === 'smtp_unconfigured') {
+      if (!isProd) {
+        delivery = 'in_app_preview';
+        otpPreview = code;
+      } else {
+        res.status(503).json({
+          error: 'Email service (SMTP) is not configured on this server. Set SMTP_HOST, SMTP_USER, and SMTP_PASS.'
+        });
+        return;
+      }
+    } else {
+      res.status(502).json({ error: `Unable to send password reset email: ${mailRes.error || 'SMTP error'}` });
+      return;
+    }
   }
+
   res.json({
     ok: true,
-    message: 'If an account matches that email, a password reset code has been issued.'
+    delivery,
+    ...(resetLinkFallback ? { resetLink: resetLinkFallback } : {}),
+    ...(!isProd && !smtpReady && otpPreview ? { otpPreview } : {}),
+    message: 'If an account matches that email, a 6-digit password reset code and reset link have been issued.'
   });
+});
+
+authRouter.post('/reset-password', (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const otpCode = String(req.body?.otpCode || '').trim();
+  const token = String(req.body?.token || '').trim();
+  const newPassword = String(req.body?.newPassword || '');
+
+  if (newPassword.length < 6) {
+    res.status(400).json({ error: 'New password must be at least 6 characters' });
+    return;
+  }
+  if (!token && (!email || !otpCode)) {
+    res.status(400).json({ error: 'Provide your email with the 6-digit reset code or a valid reset token' });
+    return;
+  }
+
+  const row = (token
+    ? db
+        .prepare(
+          `SELECT * FROM user_otps WHERE token = ? AND type = 'reset' ${email ? 'AND LOWER(email) = LOWER(?)' : ''} ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(...(email ? [token, email] : [token]))
+    : db
+        .prepare(
+          `SELECT * FROM user_otps WHERE LOWER(email) = LOWER(?) AND otp_code = ? AND type = 'reset' ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(email, otpCode)) as { id: string; email: string; expires_at: string } | undefined;
+
+  if (!row) {
+    res.status(400).json({ error: 'Invalid password reset code or link token' });
+    return;
+  }
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    res.status(400).json({ error: 'This password reset code has expired. Request a new one.' });
+    return;
+  }
+
+  const user = findUserByEmail(row.email);
+  if (!user) {
+    res.status(404).json({ error: 'Account not found' });
+    return;
+  }
+
+  const now = nowIso();
+  db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+    hashPassword(newPassword),
+    now,
+    user.id
+  );
+  db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(row.email, 'reset');
+  db.prepare(
+    `INSERT INTO security_alerts (id, user_id, type, title, detail, created_at) VALUES (?, ?, 'password_reset', 'Password Reset Completed', 'Your password was reset cleanly.', ?)`
+  ).run(generateId(), user.id, now);
+
+  res.json({
+    ok: true,
+    message: 'Password updated! Sign in with your new password.'
+  });
+});
+
+// ---------- REAL CRYPTOGRAPHIC PASSKEY (WEBAUTHN) SIGN-IN ----------
+
+authRouter.post('/passkey/options', async (req, res) => {
+  const identifier = String(req.body?.identifier || '').trim();
+  const { rpID } = resolveWebAuthnContext(req);
+
+  let userRow: DbUserRow | undefined;
+  if (identifier) {
+    if (identifier.includes('@') && !identifier.startsWith('@')) {
+      userRow = findUserByEmail(identifier);
+    } else {
+      const prof = getProfileByUsername(cleanUsername(identifier.replace(/^@/, '')));
+      if (prof) userRow = findUserById(prof.id);
+    }
+  }
+
+  let allowCredentials: Array<{ id: string; transports?: AuthenticatorTransportFuture[] }> | undefined;
+  if (userRow) {
+    const pks = db
+      .prepare('SELECT credential_id, transports FROM passkeys WHERE user_id = ?')
+      .all(userRow.id) as Array<{ credential_id: string; transports: string | null }>;
+    if (pks.length > 0) {
+      allowCredentials = pks.map((p) => {
+        let transports: AuthenticatorTransportFuture[] | undefined;
+        try {
+          if (p.transports) {
+            const parsed = JSON.parse(p.transports);
+            if (Array.isArray(parsed)) transports = parsed;
+          }
+        } catch {}
+        return { id: p.credential_id, transports };
+      });
+    }
+  }
+
+  const options = await generateAuthenticationOptions({
+    rpID,
+    userVerification: 'preferred',
+    ...(allowCredentials ? { allowCredentials } : {})
+  });
+
+  const challengeId = `wac_${generateId().replace(/-/g, '')}`;
+  const now = nowIso();
+  const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+  db.prepare(
+    `INSERT INTO webauthn_challenges (id, user_id, challenge, type, expires_at, created_at)
+     VALUES (?, ?, ?, 'auth', ?, ?)`
+  ).run(challengeId, userRow?.id || null, options.challenge, expiresAt, now);
+
+  res.json({ ok: true, challengeId, options });
+});
+
+authRouter.post('/passkey/verify', async (req, res) => {
+  const challengeId = String(req.body?.challengeId || '').trim();
+  const response = req.body?.response;
+  if (!challengeId || !response?.id) {
+    res.status(400).json({ error: 'Challenge ID and WebAuthn assertion response are required' });
+    return;
+  }
+
+  const chRow = db
+    .prepare("SELECT * FROM webauthn_challenges WHERE id = ? AND type = 'auth' LIMIT 1")
+    .get(challengeId) as { id: string; user_id: string | null; challenge: string; expires_at: string } | undefined;
+
+  if (!chRow) {
+    res.status(400).json({ error: 'Invalid or already used passkey challenge' });
+    return;
+  }
+  db.prepare('DELETE FROM webauthn_challenges WHERE id = ?').run(challengeId);
+
+  if (new Date(chRow.expires_at).getTime() < Date.now()) {
+    res.status(400).json({ error: 'Passkey sign-in challenge expired. Please try again.' });
+    return;
+  }
+
+  const pkRow = db
+    .prepare('SELECT * FROM passkeys WHERE credential_id = ? LIMIT 1')
+    .get(String(response.id)) as
+    | { id: string; user_id: string; credential_id: string; public_key: string; counter: number; transports: string | null }
+    | undefined;
+
+  if (!pkRow) {
+    res.status(401).json({ error: 'Passkey credential is not registered to any account' });
+    return;
+  }
+  if (chRow.user_id && chRow.user_id !== pkRow.user_id) {
+    res.status(401).json({ error: 'Passkey does not match the requested account' });
+    return;
+  }
+
+  const userRow = findUserById(pkRow.user_id);
+  if (!userRow) {
+    res.status(404).json({ error: 'Account not found' });
+    return;
+  }
+  if (findPermanentBanByIdentifier({ email: userRow.email, phone: userRow.phone || undefined })) {
+    res.status(403).json({ error: 'This account has been permanently restricted' });
+    return;
+  }
+
+  const { rpID, expectedOrigin } = resolveWebAuthnContext(req);
+  let transports: AuthenticatorTransportFuture[] | undefined;
+  try {
+    if (pkRow.transports) {
+      const parsed = JSON.parse(pkRow.transports);
+      if (Array.isArray(parsed)) transports = parsed;
+    }
+  } catch {}
+
+  try {
+    const verification = await verifyAuthenticationResponse({
+      response,
+      expectedChallenge: chRow.challenge,
+      expectedOrigin,
+      expectedRPID: rpID,
+      requireUserVerification: false,
+      credential: {
+        id: pkRow.credential_id,
+        publicKey: new Uint8Array(Buffer.from(pkRow.public_key, 'base64url')),
+        counter: Number(pkRow.counter || 0),
+        transports
+      }
+    });
+
+    if (!verification.verified) {
+      res.status(401).json({ error: 'Passkey cryptographic verification failed' });
+      return;
+    }
+
+    const now = nowIso();
+    db.prepare('UPDATE passkeys SET counter = ?, last_used_at = ? WHERE id = ?').run(
+      verification.authenticationInfo.newCounter,
+      now,
+      pkRow.id
+    );
+    db.prepare('UPDATE profiles SET is_online = 1, last_seen = ?, updated_at = ? WHERE id = ?').run(
+      now,
+      now,
+      userRow.id
+    );
+    recordActivityEvent({ eventType: 'login', userId: userRow.id });
+
+    const session = createSessionForUser(userRow.id, 30, 'full', null, {
+      platform: 'web',
+      userAgent: String(req.headers['user-agent'] || '')
+    });
+
+    res.json({
+      ok: true,
+      token: session.access_token,
+      ...buildUserBundle(userRow)
+    });
+  } catch (err) {
+    res.status(401).json({
+      error: err instanceof Error ? err.message : 'Passkey assertion verification failed'
+    });
+  }
 });
 
 authRouter.get('/me', requireAuth, (req: AuthedRequest, res) => {

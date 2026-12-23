@@ -102,6 +102,10 @@ import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
 import kotlinx.coroutines.delay
+import org.webrtc.EglBase
+import org.webrtc.RendererCommon
+import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoSink
 import kotlin.math.roundToInt
 
 @Composable
@@ -384,7 +388,11 @@ fun VideoCallScreen(
     onToggleMute: () -> Unit,
     onToggleCamera: () -> Unit,
     onFlipCamera: () -> Unit,
-    onEndCall: () -> Unit
+    onEndCall: () -> Unit,
+    eglContext: EglBase.Context? = null,
+    hasRemoteVideo: Boolean = false,
+    onAttachLocalSink: (VideoSink?) -> Unit = {},
+    onAttachRemoteSink: (VideoSink?) -> Unit = {}
 ) {
     KeepScreenAwake()
     BackHandler { onEndCall() }
@@ -393,6 +401,9 @@ fun VideoCallScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var dragX by remember { mutableFloatStateOf(0f) }
     var dragY by remember { mutableFloatStateOf(0f) }
+
+    var remoteRenderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
+    var localRenderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
 
     LaunchedEffect(controlsVisible) {
         if (controlsVisible) {
@@ -412,30 +423,63 @@ fun VideoCallScreen(
             .clickable { controlsVisible = !controlsVisible }
             .windowInsetsPadding(WindowInsets.safeDrawing)
     ) {
-        // Release CameraX cleanly as soon as the video call ends or leaves composition
-        DisposableEffect(context) {
+        // Release WebRTC renderers (and CameraX fallback if used) cleanly on exit
+        DisposableEffect(context, eglContext) {
             onDispose {
-                runCatching { ProcessCameraProvider.getInstance(context).get().unbindAll() }
+                onAttachRemoteSink(null)
+                onAttachLocalSink(null)
+                runCatching { remoteRenderer?.release() }
+                runCatching { localRenderer?.release() }
+                remoteRenderer = null
+                localRenderer = null
+                if (eglContext == null) {
+                    runCatching { ProcessCameraProvider.getInstance(context).get().unbindAll() }
+                }
             }
         }
 
-        // Remote full-screen view (peer avatar & status placeholder when remote stream attaches via P2P)
-        Column(
-            modifier = Modifier.align(Alignment.Center),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            UserAvatar(displayName = session.peerDisplayName, avatarUrl = session.peerAvatarUrl, size = 104.dp)
-            Text(session.peerDisplayName, color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            Text(
-                text = when (session.status) {
-                    CallStatus.CALLING -> "Calling…"
-                    CallStatus.RINGING -> "Ringing…"
-                    else -> formatCallDuration(session.elapsedSec)
+        if (eglContext != null) {
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceViewRenderer(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        init(eglContext, null)
+                        setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                        setEnableHardwareScaler(true)
+                        setMirror(false)
+                        remoteRenderer = this
+                        onAttachRemoteSink(this)
+                    }
                 },
-                color = Color(0xFFBFDBFE),
-                style = MaterialTheme.typography.bodyMedium
+                update = { view ->
+                    onAttachRemoteSink(view)
+                },
+                modifier = Modifier.fillMaxSize()
             )
+        }
+
+        // Peer avatar & status overlay shown until remote video frames arrive
+        if (!hasRemoteVideo) {
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                UserAvatar(displayName = session.peerDisplayName, avatarUrl = session.peerAvatarUrl, size = 104.dp)
+                Text(session.peerDisplayName, color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(
+                    text = when (session.status) {
+                        CallStatus.CALLING -> "Calling…"
+                        CallStatus.RINGING -> "Ringing…"
+                        else -> formatCallDuration(session.elapsedSec)
+                    },
+                    color = Color(0xFFBFDBFE),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
         }
 
         // Top overlay: Network quality + Camera Off / Muted indicators
@@ -462,7 +506,7 @@ fun VideoCallScreen(
             }
         }
 
-        // Small draggable local self-view using real CameraX PreviewView
+        // Small draggable local self-view using WebRTC SurfaceViewRenderer (or CameraX fallback when no EGL context)
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
@@ -482,36 +526,61 @@ fun VideoCallScreen(
             contentAlignment = Alignment.Center
         ) {
             if (session.isCameraEnabled && hasCameraPerm) {
-                AndroidView(
-                    factory = { ctx ->
-                        PreviewView(ctx).apply {
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                            scaleType = PreviewView.ScaleType.FILL_CENTER
-                        }
-                    },
-                    update = { previewView ->
-                        val future = ProcessCameraProvider.getInstance(context)
-                        future.addListener({
-                            runCatching {
-                                val provider = future.get()
-                                val preview = Preview.Builder().build().also {
-                                    it.setSurfaceProvider(previewView.surfaceProvider)
-                                }
-                                val selector = if (session.isFrontCamera) {
-                                    CameraSelector.DEFAULT_FRONT_CAMERA
-                                } else {
-                                    CameraSelector.DEFAULT_BACK_CAMERA
-                                }
-                                provider.unbindAll()
-                                provider.bindToLifecycle(lifecycleOwner, selector, preview)
+                if (eglContext != null) {
+                    AndroidView(
+                        factory = { ctx ->
+                            SurfaceViewRenderer(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                init(eglContext, null)
+                                setZOrderMediaOverlay(true)
+                                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                                setEnableHardwareScaler(true)
+                                setMirror(session.isFrontCamera)
+                                localRenderer = this
+                                onAttachLocalSink(this)
                             }
-                        }, ContextCompat.getMainExecutor(context))
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
+                        },
+                        update = { view ->
+                            view.setMirror(session.isFrontCamera)
+                            onAttachLocalSink(view)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    AndroidView(
+                        factory = { ctx ->
+                            PreviewView(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                scaleType = PreviewView.ScaleType.FILL_CENTER
+                            }
+                        },
+                        update = { previewView ->
+                            val future = ProcessCameraProvider.getInstance(context)
+                            future.addListener({
+                                runCatching {
+                                    val provider = future.get()
+                                    val preview = Preview.Builder().build().also {
+                                        it.setSurfaceProvider(previewView.surfaceProvider)
+                                    }
+                                    val selector = if (session.isFrontCamera) {
+                                        CameraSelector.DEFAULT_FRONT_CAMERA
+                                    } else {
+                                        CameraSelector.DEFAULT_BACK_CAMERA
+                                    }
+                                    provider.unbindAll()
+                                    provider.bindToLifecycle(lifecycleOwner, selector, preview)
+                                }
+                            }, ContextCompat.getMainExecutor(context))
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             } else {
                 Text("Camera Off", color = Color.White.copy(alpha = 0.8f), style = MaterialTheme.typography.labelSmall)
             }

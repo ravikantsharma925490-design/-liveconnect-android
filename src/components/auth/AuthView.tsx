@@ -11,9 +11,12 @@ import {
   AlertCircle,
   KeyRound,
   ArrowRight,
-  Globe
+  Globe,
+  Fingerprint,
+  ExternalLink
 } from 'lucide-react';
 import { signInWithPopup } from 'firebase/auth';
+import { startAuthentication } from '@simplewebauthn/browser';
 import { apiRequest, setStoredToken } from '../../lib/api';
 import { firebaseAuth, googleProvider } from '../../lib/firebase';
 import { getLanguageEntry } from '../../lib/i18n';
@@ -32,7 +35,7 @@ export function AuthView({
   onAuthSuccess: (payload: { token: string; user: AuthUser; profile: Profile | null; needsOnboarding?: boolean }) => void;
   onNavigateRoute: (path: '/terms' | '/privacy') => void;
 }) {
-  const [mode, setMode] = useState<'login' | 'signup' | 'otp' | 'forgot' | 'two_step'>('login');
+  const [mode, setMode] = useState<'login' | 'signup' | 'otp' | 'forgot' | 'reset' | 'two_step'>('login');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
@@ -49,8 +52,17 @@ export function AuthView({
   const [signupCountry, setSignupCountry] = useState('India');
   const [signupPassword, setSignupPassword] = useState('');
   const [otpCode, setOtpCode] = useState('');
+  const [otpVerifyToken, setOtpVerifyToken] = useState('');
+  const [otpVerificationLink, setOtpVerificationLink] = useState('');
   const [otpNotice, setOtpNotice] = useState('');
   const [totpCode, setTotpCode] = useState('');
+
+  // Reset password fields
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetOtp, setResetOtp] = useState('');
+  const [resetToken, setResetToken] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
 
   // Legal & Language Modals
   const [agreementOpen, setAgreementOpen] = useState(false);
@@ -61,6 +73,25 @@ export function AuthView({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const rt = params.get('reset_token') || '';
+    const st = params.get('signup_verify_token') || '';
+    const qEmail = params.get('email') || '';
+    if (rt) {
+      setResetToken(rt);
+      if (qEmail) setResetEmail(qEmail);
+      setMode('reset');
+      setInfo('Enter your new password below to complete the reset.');
+    } else if (st) {
+      setOtpVerifyToken(st);
+      if (qEmail) setSignupEmail(qEmail);
+      setMode('otp');
+      setOtpNotice('Verification link detected! Complete your signup verification below.');
+    }
+  }, []);
 
   const checkUsername = async (raw: string) => {
     const clean = raw.toLowerCase().replace(/[^a-z0-9_]/g, '');
@@ -135,28 +166,85 @@ export function AuthView({
     }
   };
 
-  const requestSignupOtp = async () => {
+  const triggerPasskeyLogin = async () => {
     setError('');
+    setInfo('');
+    if (typeof window === 'undefined' || !window.PublicKeyCredential) {
+      setError('Passkeys (WebAuthn) are not supported in this browser.');
+      return;
+    }
     setBusy(true);
     try {
-      const res = await apiRequest<{ ok: boolean; expiresInMinutes: number; delivery: string; otpPreview?: string }>(
-        '/api/auth/signup/request-otp',
+      const optRes = await apiRequest<{ ok: boolean; challengeId: string; options: any }>(
+        '/api/auth/passkey/options',
         {
           method: 'POST',
-          body: {
-            email: signupEmail,
-            username: signupUsername,
-            phoneNumber: signupPhone,
-            age: Number(signupAge)
-          }
+          body: identifier.trim() ? { identifier: identifier.trim() } : {}
         }
       );
+      const assertion = await startAuthentication({ optionsJSON: optRes.options });
+      const res = await apiRequest<any>('/api/auth/passkey/verify', {
+        method: 'POST',
+        body: {
+          challengeId: optRes.challengeId,
+          response: assertion
+        }
+      });
+      setStoredToken(res.token);
+      onAuthSuccess({
+        token: res.token,
+        user: res.user,
+        profile: res.profile,
+        needsOnboarding: Boolean(res.needsOnboarding)
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Passkey sign-in failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const requestSignupOtp = async () => {
+    setError('');
+    setOtpVerificationLink('');
+    setOtpVerifyToken('');
+    setBusy(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        expiresInMinutes: number;
+        delivery: string;
+        otpPreview?: string;
+        verificationLink?: string;
+        message?: string;
+      }>('/api/auth/signup/request-otp', {
+        method: 'POST',
+        body: {
+          email: signupEmail,
+          username: signupUsername,
+          phoneNumber: signupPhone,
+          age: Number(signupAge)
+        }
+      });
       setMode('otp');
-      setOtpNotice(
-        res.otpPreview
-          ? `6-digit verification code sent (expires in ${res.expiresInMinutes} min). Verification code: ${res.otpPreview}`
-          : `We sent a 6-digit verification code to ${signupEmail} (expires in ${res.expiresInMinutes} minutes).`
-      );
+      if (res.delivery === 'verification_link' && res.verificationLink) {
+        setOtpVerificationLink(res.verificationLink);
+        try {
+          const parsed = new URL(res.verificationLink);
+          const tok = parsed.searchParams.get('signup_verify_token') || '';
+          if (tok) setOtpVerifyToken(tok);
+        } catch {}
+        setOtpNotice(
+          res.message ||
+            'Daily SMTP limit reached. Use the instant verification link below to complete registration.'
+        );
+      } else {
+        setOtpNotice(
+          res.otpPreview
+            ? `6-digit verification code ready (expires in ${res.expiresInMinutes} min). Preview code: ${res.otpPreview}`
+            : `We sent a 6-digit verification code to ${signupEmail} (expires in ${res.expiresInMinutes} minutes).`
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send OTP');
     } finally {
@@ -164,7 +252,7 @@ export function AuthView({
     }
   };
 
-  const handleVerifyOtp = async (e: React.FormEvent) => {
+  const handleVerifyOtp = async (e: React.FormEvent, explicitToken?: string) => {
     e.preventDefault();
     setError('');
     setBusy(true);
@@ -173,7 +261,8 @@ export function AuthView({
         method: 'POST',
         body: {
           email: signupEmail,
-          otpCode,
+          otpCode: explicitToken ? '' : otpCode,
+          verifyToken: explicitToken || otpVerifyToken || undefined,
           password: signupPassword,
           username: signupUsername,
           displayName: signupName || signupUsername,
@@ -194,16 +283,75 @@ export function AuthView({
   const handleForgot = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setInfo('');
     setBusy(true);
     try {
-      const res = await apiRequest<{ message: string }>('/api/auth/forgot-password', {
+      const targetEmail = (resetEmail || identifier).trim();
+      const res = await apiRequest<{
+        message: string;
+        delivery?: string;
+        resetLink?: string;
+        otpPreview?: string;
+      }>('/api/auth/forgot-password', {
         method: 'POST',
-        body: { email: identifier }
+        body: { email: targetEmail }
       });
-      setInfo(res.message);
-      setMode('login');
+      setResetEmail(targetEmail);
+      if (res.resetLink) {
+        try {
+          const parsed = new URL(res.resetLink);
+          const tok = parsed.searchParams.get('reset_token') || '';
+          if (tok) setResetToken(tok);
+        } catch {}
+      }
+      setInfo(
+        res.otpPreview
+          ? `${res.message} Preview reset code: ${res.otpPreview}`
+          : res.message
+      );
+      setMode('reset');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Reset request failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setInfo('');
+    if (resetNewPassword.length < 6) {
+      setError('New password must be at least 6 characters.');
+      return;
+    }
+    if (resetNewPassword !== resetConfirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: string }>('/api/auth/reset-password', {
+        method: 'POST',
+        body: {
+          email: resetEmail.trim(),
+          otpCode: resetOtp.trim() || undefined,
+          token: resetToken.trim() || undefined,
+          newPassword: resetNewPassword
+        }
+      });
+      setInfo(res.message || 'Password updated! Sign in with your new password.');
+      setResetOtp('');
+      setResetToken('');
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+      if (resetEmail) setIdentifier(resetEmail);
+      setMode('login');
+      if (typeof window !== 'undefined' && window.location.search.includes('reset_token')) {
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reset password');
     } finally {
       setBusy(false);
     }
@@ -339,23 +487,35 @@ export function AuthView({
               <span className="bg-slate-950 px-2.5 text-[11px] uppercase text-slate-500">or</span>
             </div>
 
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setPendingAction('google');
-                setAgreementOpen(true);
-              }}
-              className="flex w-full items-center justify-center gap-2.5 rounded-xl border border-slate-700 bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
-            >
-              <svg viewBox="0 0 24 24" className="h-4 w-4">
-                <path
-                  fill="#4285F4"
-                  d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81z"
-                />
-              </svg>
-              Continue with Google
-            </button>
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setPendingAction('google');
+                  setAgreementOpen(true);
+                }}
+                className="flex w-full items-center justify-center gap-2.5 rounded-xl border border-slate-700 bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
+              >
+                <svg viewBox="0 0 24 24" className="h-4 w-4">
+                  <path
+                    fill="#4285F4"
+                    d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81z"
+                  />
+                </svg>
+                Continue with Google
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={triggerPasskeyLogin}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-blue-500/35 bg-blue-950/30 py-2.5 text-sm font-semibold text-blue-200 hover:bg-blue-900/40 disabled:opacity-50"
+              >
+                <Fingerprint size={16} className="text-blue-400" />
+                Sign in with Passkey
+              </button>
+            </div>
           </form>
         )}
 
@@ -481,22 +641,37 @@ export function AuthView({
         )}
 
         {mode === 'otp' && (
-          <form onSubmit={handleVerifyOtp} className="space-y-4">
+          <form onSubmit={(e) => handleVerifyOtp(e)} className="space-y-4">
             <div>
               <h2 className="text-base font-bold text-white">Verify your email</h2>
               <p className="mt-1 text-xs leading-relaxed text-slate-300">{otpNotice}</p>
             </div>
-            <div>
-              <label className="text-xs font-semibold text-slate-300">6-Digit OTP Code</label>
-              <input
-                required
-                maxLength={6}
-                value={otpCode}
-                onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="123456"
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-center font-mono text-xl tracking-[0.4em] text-white outline-none focus:border-blue-500"
-              />
-            </div>
+            {otpVerificationLink && (
+              <div className="rounded-xl border border-blue-500/30 bg-blue-950/30 p-3 text-xs text-blue-200">
+                <p className="mb-2 font-semibold">Instant Verification Link Fallback:</p>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={(e) => handleVerifyOtp(e as any, otpVerifyToken)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500"
+                >
+                  <ExternalLink size={13} /> Verify &amp; Create Account Now
+                </button>
+              </div>
+            )}
+            {!otpVerificationLink && (
+              <div>
+                <label className="text-xs font-semibold text-slate-300">6-Digit OTP Code</label>
+                <input
+                  required={!otpVerifyToken}
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="123456"
+                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-center font-mono text-xl tracking-[0.4em] text-white outline-none focus:border-blue-500"
+                />
+              </div>
+            )}
             <div className="flex gap-2">
               <button
                 type="button"
@@ -505,13 +680,15 @@ export function AuthView({
               >
                 Back
               </button>
-              <button
-                type="submit"
-                disabled={busy || otpCode.length !== 6}
-                className="flex-1 rounded-xl bg-emerald-600 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-              >
-                {busy ? 'Verifying...' : 'Verify & Create Account'}
-              </button>
+              {!otpVerificationLink && (
+                <button
+                  type="submit"
+                  disabled={busy || (!otpVerifyToken && otpCode.length !== 6)}
+                  className="flex-1 rounded-xl bg-emerald-600 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {busy ? 'Verifying...' : 'Verify & Create Account'}
+                </button>
+              )}
             </div>
           </form>
         )}
@@ -542,11 +719,14 @@ export function AuthView({
         {mode === 'forgot' && (
           <form onSubmit={handleForgot} className="space-y-3.5">
             <h2 className="text-base font-bold text-white">Reset Password</h2>
+            <p className="text-xs text-slate-400">
+              Enter your account email and we will send a 6-digit reset code and reset link.
+            </p>
             <input
               required
               type="email"
-              value={identifier}
-              onChange={(e) => setIdentifier(e.target.value)}
+              value={resetEmail || identifier}
+              onChange={(e) => setResetEmail(e.target.value)}
               placeholder="Registered email"
               className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2.5 text-sm text-white outline-none focus:border-blue-500"
             />
@@ -558,8 +738,77 @@ export function AuthView({
               >
                 Cancel
               </button>
-              <button type="submit" className="flex-1 rounded-xl bg-blue-600 py-2 text-xs font-semibold text-white">
-                Send Reset Code
+              <button
+                type="submit"
+                disabled={busy}
+                className="flex-1 rounded-xl bg-blue-600 py-2 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {busy ? 'Sending...' : 'Send Reset Code'}
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMode('reset')}
+              className="w-full text-center text-xs font-medium text-blue-400 hover:underline"
+            >
+              Already have a 6-digit reset code? Enter it here
+            </button>
+          </form>
+        )}
+
+        {mode === 'reset' && (
+          <form onSubmit={handleResetPassword} className="space-y-3">
+            <h2 className="text-base font-bold text-white">Set New Password</h2>
+            <input
+              required
+              type="email"
+              value={resetEmail}
+              onChange={(e) => setResetEmail(e.target.value)}
+              placeholder="Account email"
+              className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 text-sm text-white outline-none focus:border-blue-500"
+            />
+            {!resetToken && (
+              <input
+                required
+                maxLength={6}
+                value={resetOtp}
+                onChange={(e) => setResetOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="6-digit reset code"
+                className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 font-mono text-sm tracking-widest text-white outline-none focus:border-blue-500"
+              />
+            )}
+            <input
+              required
+              minLength={6}
+              type="password"
+              value={resetNewPassword}
+              onChange={(e) => setResetNewPassword(e.target.value)}
+              placeholder="New password (6+ chars)"
+              className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 text-sm text-white outline-none focus:border-blue-500"
+            />
+            <input
+              required
+              minLength={6}
+              type="password"
+              value={resetConfirmPassword}
+              onChange={(e) => setResetConfirmPassword(e.target.value)}
+              placeholder="Confirm new password"
+              className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 text-sm text-white outline-none focus:border-blue-500"
+            />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setMode('login')}
+                className="flex-1 rounded-xl border border-slate-700 py-2 text-xs font-semibold text-slate-300"
+              >
+                Back to Sign In
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="flex-1 rounded-xl bg-emerald-600 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {busy ? 'Updating...' : 'Update Password'}
               </button>
             </div>
           </form>

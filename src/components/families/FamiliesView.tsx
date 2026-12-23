@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { collection, limit, onSnapshot, orderBy, query } from 'firebase/firestore';
 import {
   Users,
   Plus,
-  KeyRound,
   Send,
   ShieldCheck,
   Check,
@@ -12,13 +12,25 @@ import {
   Settings2,
   Pin,
   Trash2,
-  Flag
+  Flag,
+  ArrowLeft
 } from 'lucide-react';
 import { apiRequest } from '../../lib/api';
+import { firebaseAuth, firestoreDb } from '../../lib/firebase';
+import { playMessageSound } from '../../lib/soundAlerts';
 import type { FamilySummary, Profile } from '../../lib/types';
 import { FamilyInfoDrawer } from './FamilyInfoDrawer';
+import { UserAvatar } from '../common/UiPrimitives';
 
-export function FamiliesView({ myUserId }: { myUserId: string }) {
+export function FamiliesView({
+  myUserId,
+  onActiveFamilyChange,
+  onNotify
+}: {
+  myUserId: string;
+  onActiveFamilyChange?: (active: boolean) => void;
+  onNotify?: (msg: string, type?: 'success' | 'error' | 'info') => void;
+}) {
   const [myFamilies, setMyFamilies] = useState<FamilySummary[]>([]);
   const [discoverFamilies, setDiscoverFamilies] = useState<FamilySummary[]>([]);
   const [pendingInvites, setPendingInvites] = useState<Array<Record<string, any>>>([]);
@@ -48,7 +60,6 @@ export function FamiliesView({ myUserId }: { myUserId: string }) {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  // Parity modals & drawers
   const [infoOpen, setInfoOpen] = useState(false);
   const [pollModalOpen, setPollModalOpen] = useState(false);
   const [pollQuestion, setPollQuestion] = useState('');
@@ -58,6 +69,13 @@ export function FamiliesView({ myUserId }: { myUserId: string }) {
   const [selectedInviteIds, setSelectedInviteIds] = useState<string[]>([]);
   const [reportMsgId, setReportMsgId] = useState<string | null>(null);
   const [reportDetails, setReportDetails] = useState('');
+
+  const seenFamilyMsgIdsRef = useRef<Set<string>>(new Set());
+  const initialFamilyLoadRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    onActiveFamilyChange?.(Boolean(selectedFamilyId && detail));
+  }, [Boolean(selectedFamilyId && detail)]);
 
   const loadFamilies = async () => {
     try {
@@ -69,16 +87,24 @@ export function FamiliesView({ myUserId }: { myUserId: string }) {
       setMyFamilies(res.myFamilies || []);
       setDiscoverFamilies(res.discoverFamilies || []);
       setPendingInvites(res.pendingInvites || []);
-      if (!selectedFamilyId && res.myFamilies?.length) {
-        setSelectedFamilyId(res.myFamilies[0].id);
-      }
     } catch {}
   };
 
   const loadDetail = async (id: string) => {
     try {
       const res = await apiRequest<any>(`/api/families/${id}`);
+      const msgs = (res?.messages || []) as Array<{ id: string; sender_id: string }>;
+      const isInitial = initialFamilyLoadRef.current !== id;
+      let hasNewFromOther = false;
+      for (const m of msgs) {
+        if (!seenFamilyMsgIdsRef.current.has(m.id)) {
+          seenFamilyMsgIdsRef.current.add(m.id);
+          if (!isInitial && m.sender_id && m.sender_id !== myUserId) hasNewFromOther = true;
+        }
+      }
+      initialFamilyLoadRef.current = id;
       setDetail(res);
+      if (hasNewFromOther) playMessageSound();
     } catch {}
   };
 
@@ -87,14 +113,38 @@ export function FamiliesView({ myUserId }: { myUserId: string }) {
   }, []);
 
   useEffect(() => {
-    if (selectedFamilyId) {
-      loadDetail(selectedFamilyId);
-      const timer = setInterval(() => loadDetail(selectedFamilyId), 5000);
-      return () => clearInterval(timer);
-    } else {
+    if (!selectedFamilyId) {
       setDetail(null);
+      return;
     }
-  }, [selectedFamilyId]);
+    loadDetail(selectedFamilyId);
+    let timer = setInterval(() => loadDetail(selectedFamilyId), 12000);
+    let unsub: (() => void) | undefined;
+    const fbUid = firebaseAuth.currentUser?.uid;
+    if (fbUid && fbUid === myUserId) {
+      try {
+        const q = query(
+          collection(firestoreDb, 'families', selectedFamilyId, 'messages'),
+          orderBy('createdAt', 'desc'),
+          limit(50)
+        );
+        unsub = onSnapshot(
+          q,
+          (snap) => {
+            if (!snap.empty) loadDetail(selectedFamilyId);
+          },
+          () => {
+            clearInterval(timer);
+            timer = setInterval(() => loadDetail(selectedFamilyId), 5000);
+          }
+        );
+      } catch {}
+    }
+    return () => {
+      clearInterval(timer);
+      if (unsub) unsub();
+    };
+  }, [selectedFamilyId, myUserId]);
 
   const createFamily = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -108,6 +158,7 @@ export function FamiliesView({ myUserId }: { myUserId: string }) {
       setShowCreate(false);
       await loadFamilies();
       setSelectedFamilyId(res.family.id);
+      onNotify?.('Family created', 'success');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create Family');
     }
@@ -132,7 +183,7 @@ export function FamiliesView({ myUserId }: { myUserId: string }) {
       setJoinCode('');
       await loadFamilies();
       if (res.status === 'active') setSelectedFamilyId(res.familyId);
-      else setNotice('Join request submitted for Family admin approval.');
+      else setNotice('Join request submitted for admin approval.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to join Family');
     }
@@ -148,6 +199,7 @@ export function FamiliesView({ myUserId }: { myUserId: string }) {
         body: { content: draft.trim(), safeCheckin }
       });
       if (!safeCheckin) setDraft('');
+      else onNotify?.("Safety check-in sent!", 'success');
       loadDetail(selectedFamilyId);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to send');
@@ -197,9 +249,9 @@ export function FamiliesView({ myUserId }: { myUserId: string }) {
         body: { userIds: selectedInviteIds.slice(0, 10) }
       });
       setInviteModalOpen(false);
-      setNotice(`Sent ${res.sentCount} Family invitation(s).`);
+      setNotice(`Sent ${res.sentCount} invitation(s).`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to send invitations');
+      setError(err instanceof Error ? err.message : 'Failed to invite');
     }
   };
 
@@ -210,6 +262,33 @@ export function FamiliesView({ myUserId }: { myUserId: string }) {
       body: { action }
     });
     loadDetail(selectedFamilyId);
+  };
+
+  const pinMessage = async (msgId: string, currentlyPinned: boolean) => {
+    if (!selectedFamilyId) return;
+    await apiRequest(`/api/families/${selectedFamilyId}/messages/${msgId}/pin`, {
+      method: 'POST',
+      body: { pinned: !currentlyPinned }
+    });
+    loadDetail(selectedFamilyId);
+  };
+
+  const deleteMessage = async (msgId: string) => {
+    if (!selectedFamilyId) return;
+    await apiRequest(`/api/families/${selectedFamilyId}/messages/${msgId}`, { method: 'DELETE' });
+    loadDetail(selectedFamilyId);
+  };
+
+  const submitAnonymousReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedFamilyId || !reportMsgId) return;
+    await apiRequest(`/api/families/${selectedFamilyId}/messages/${reportMsgId}/report`, {
+      method: 'POST',
+      body: { reason: reportDetails || 'Reported anonymously by Family member' }
+    });
+    setReportMsgId(null);
+    setReportDetails('');
+    onNotify?.('Anonymous report submitted to admins', 'success');
   };
 
   const leaveFamily = async () => {
@@ -224,62 +303,72 @@ export function FamiliesView({ myUserId }: { myUserId: string }) {
   const pinnedMsg = detail?.messages.find((m) => m.is_pinned && !m.is_deleted);
 
   return (
-    <div className="grid h-[calc(100vh-8rem)] grid-cols-1 overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 md:grid-cols-[310px_1fr]">
-      <div className="flex flex-col border-r border-slate-800">
-        <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3.5">
-          <h2 className="text-base font-bold text-white">Families (up to 5,000)</h2>
+    <div
+      className={`grid overflow-hidden rounded-none border-0 bg-white dark:bg-neutral-900 md:h-[calc(100vh-2.5rem)] md:grid-cols-[330px_1fr] md:rounded-3xl md:border md:border-neutral-200 md:shadow-sm dark:md:border-neutral-800 ${
+        selectedFamilyId && detail ? 'h-[100dvh]' : 'min-h-[calc(100dvh-8.5rem)]'
+      }`}
+    >
+      {/* Left Family List */}
+      <div className={`flex-col border-neutral-200 dark:border-neutral-800 md:flex md:border-r ${selectedFamilyId && detail ? 'hidden' : 'flex'}`}>
+        <div className="flex items-center justify-between border-b border-neutral-200 px-4 py-3.5 dark:border-neutral-800">
+          <div>
+            <h1 className="text-lg font-bold text-neutral-900 dark:text-white">Family</h1>
+            <p className="text-[11px] text-neutral-500 dark:text-neutral-400">Up to 5,000 members</p>
+          </div>
           <button
             type="button"
             onClick={() => setShowCreate(!showCreate)}
-            className="flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500"
+            className="flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-bold text-white shadow-md shadow-blue-500/20 hover:bg-blue-500"
           >
             <Plus size={14} /> Create
           </button>
         </div>
 
         {showCreate && (
-          <form onSubmit={createFamily} className="space-y-2 border-b border-slate-800 bg-slate-900 p-3">
+          <form onSubmit={createFamily} className="space-y-2 border-b border-neutral-200 bg-neutral-50 p-3 dark:border-neutral-800 dark:bg-neutral-950">
             <input
               required
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              placeholder="Family name..."
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              placeholder="Family group name..."
+              className="w-full rounded-xl border border-neutral-200 bg-white px-3 py-2 text-xs text-neutral-900 dark:border-neutral-700 dark:bg-neutral-900 dark:text-white"
             />
-            <button type="submit" className="w-full rounded-lg bg-blue-600 py-1.5 text-xs font-semibold text-white">
+            <button type="submit" className="w-full rounded-xl bg-blue-600 py-2 text-xs font-bold text-white">
               Create Family Group
             </button>
           </form>
         )}
 
-        <div className="flex gap-1.5 border-b border-slate-800 p-3">
+        <div className="flex gap-1.5 border-b border-neutral-200 p-3 dark:border-neutral-800">
           <input
             value={joinCode}
             onChange={(e) => setJoinCode(e.target.value)}
-            placeholder="Invite code (LC-...)"
-            className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+            placeholder="Join with invite code (LC-...)"
+            className="min-w-0 flex-1 rounded-xl border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-900 dark:border-neutral-700 dark:bg-neutral-950 dark:text-white"
           />
           <button
             type="button"
             onClick={() => joinCode.trim() && joinByCodeOrId({ inviteCode: joinCode })}
-            className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-blue-400 hover:bg-slate-800"
+            className="rounded-xl bg-blue-50 px-3 py-2 text-xs font-bold text-blue-600 hover:bg-blue-100 dark:bg-blue-950/60 dark:text-blue-400"
           >
             Join
           </button>
         </div>
 
         {pendingInvites.length > 0 && (
-          <div className="border-b border-slate-800 bg-blue-950/30 p-3 space-y-2">
-            <div className="text-[11px] font-bold uppercase text-blue-300">Pending Invites ({pendingInvites.length})</div>
+          <div className="space-y-2 border-b border-amber-200 bg-amber-50/60 p-3 dark:border-amber-900/40 dark:bg-amber-950/20">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+              Pending Invites ({pendingInvites.length})
+            </div>
             {pendingInvites.map((inv) => (
-              <div key={inv.id} className="rounded-xl border border-slate-800 bg-slate-900 p-2.5 text-xs">
-                <div className="font-bold text-white">{inv.family_name}</div>
-                <div className="text-[11px] text-slate-400">Invited by {inv.inviter_name}</div>
+              <div key={inv.id} className="rounded-2xl border border-amber-200 bg-white p-2.5 text-xs dark:border-neutral-800 dark:bg-neutral-900">
+                <div className="font-bold text-neutral-900 dark:text-white">{inv.family_name}</div>
+                <div className="text-[11px] text-neutral-500">Invited by {inv.inviter_name}</div>
                 <div className="mt-2 flex gap-1.5">
-                  <button type="button" onClick={() => respondInvite(inv.id, 'accept')} className="flex-1 rounded-lg bg-blue-600 py-1 text-[11px] font-semibold text-white">
+                  <button type="button" onClick={() => respondInvite(inv.id, 'accept')} className="flex-1 rounded-xl bg-blue-600 py-1.5 text-[11px] font-bold text-white">
                     Accept
                   </button>
-                  <button type="button" onClick={() => respondInvite(inv.id, 'decline')} className="flex-1 rounded-lg border border-slate-700 py-1 text-[11px] text-slate-300">
+                  <button type="button" onClick={() => respondInvite(inv.id, 'decline')} className="flex-1 rounded-xl border border-neutral-200 py-1.5 text-[11px] font-semibold text-neutral-600 dark:border-neutral-700 dark:text-neutral-300">
                     Decline
                   </button>
                 </div>
@@ -288,47 +377,48 @@ export function FamiliesView({ myUserId }: { myUserId: string }) {
           </div>
         )}
 
-        {error && <div className="bg-red-950/50 px-3 py-2 text-xs text-red-300">{error}</div>}
-        {notice && <div className="bg-emerald-950/50 px-3 py-2 text-xs text-emerald-300">{notice}</div>}
+        {error && <div className="bg-red-50 px-3 py-2 text-xs text-red-600 dark:bg-red-950/50 dark:text-red-300">{error}</div>}
+        {notice && <div className="bg-emerald-50 px-3 py-2 text-xs text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">{notice}</div>}
 
-        <div className="lc-scroll flex-1 divide-y divide-slate-800/70 overflow-y-auto">
-          {myFamilies.map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => setSelectedFamilyId(f.id)}
-              className={`flex w-full items-center gap-3 px-4 py-3 text-left ${
-                f.id === selectedFamilyId ? 'bg-slate-800/80' : 'hover:bg-slate-900'
-              }`}
-            >
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-600/20 text-indigo-400">
-                <Users size={18} />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-sm font-semibold text-white">{f.name}</div>
-                <div className="text-[11px] text-slate-400">
-                  {f.member_count} members · Invite: {f.invite_code}
+        <div className="lc-scroll flex-1 divide-y divide-neutral-100 overflow-y-auto dark:divide-neutral-800/70">
+          {myFamilies.map((f) => {
+            const active = f.id === selectedFamilyId;
+            return (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setSelectedFamilyId(f.id)}
+                className={`flex w-full items-center gap-3 px-4 py-3 text-left transition ${
+                  active ? 'bg-blue-50 dark:bg-blue-950/30' : 'hover:bg-neutral-50 dark:hover:bg-neutral-800/40'
+                }`}
+              >
+                <UserAvatar src={f.photo_url} name={f.name} size="md" />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-sm font-bold text-neutral-900 dark:text-white">{f.name}</div>
+                  <div className="truncate text-xs text-neutral-500 dark:text-neutral-400">
+                    {f.member_count} members · {f.last_message_text || 'No messages yet'}
+                  </div>
                 </div>
-              </div>
-            </button>
-          ))}
+              </button>
+            );
+          })}
 
           {discoverFamilies.length > 0 && (
             <div className="p-3">
-              <div className="mb-2 text-[11px] font-bold uppercase text-slate-500">Discover Families</div>
+              <div className="mb-2 px-1 text-[11px] font-bold uppercase tracking-wider text-neutral-400">Discover</div>
               <div className="space-y-2">
                 {discoverFamilies.map((f) => (
-                  <div key={f.id} className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/60 p-2.5">
+                  <div key={f.id} className="flex items-center justify-between gap-2 rounded-2xl border border-neutral-200 p-2.5 dark:border-neutral-800">
                     <div className="min-w-0">
-                      <div className="truncate text-xs font-semibold text-white">{f.name}</div>
-                      <div className="text-[11px] text-slate-400">{f.member_count} members</div>
+                      <div className="truncate text-xs font-bold text-neutral-900 dark:text-white">{f.name}</div>
+                      <div className="text-[11px] text-neutral-500">{f.member_count} members</div>
                     </div>
                     <button
                       type="button"
                       onClick={() => joinByCodeOrId({ familyId: f.id })}
-                      className="rounded-lg bg-blue-600/20 px-2.5 py-1 text-xs font-semibold text-blue-300"
+                      className="rounded-xl bg-blue-600 px-3 py-1 text-[11px] font-bold text-white"
                     >
-                      Request
+                      Join
                     </button>
                   </div>
                 ))}
@@ -338,351 +428,265 @@ export function FamiliesView({ myUserId }: { myUserId: string }) {
         </div>
       </div>
 
-      <div className="flex min-h-0 flex-col">
-        {detail ? (
+      {/* Right Family Chat View */}
+      <div className={`relative flex-col ${selectedFamilyId && detail ? 'flex' : 'hidden md:flex'} h-full overflow-hidden`}>
+        {selectedFamilyId && detail ? (
           <>
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
-              <div>
-                <h3 className="font-bold text-white">{detail.family.name}</h3>
-                <p className="text-xs text-slate-400">
-                  {detail.family.member_count} / {detail.family.max_members} members · Invite:{' '}
-                  <span className="font-mono text-blue-300">{detail.family.invite_code}</span>
-                </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 bg-white px-3 py-2.5 dark:border-neutral-800 dark:bg-neutral-900">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedFamilyId(null)}
+                  aria-label="Back to families"
+                  className="flex h-9 w-9 items-center justify-center rounded-xl text-neutral-600 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800 md:hidden"
+                >
+                  <ArrowLeft size={18} />
+                </button>
+                <UserAvatar src={detail.family.photo_url} name={detail.family.name} size="sm" />
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-bold text-neutral-900 dark:text-white">{detail.family.name}</div>
+                  <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                    {detail.family.member_count} members · Role: {detail.myMember.role}
+                  </div>
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => sendMessage(undefined, true)}
-                  className="flex items-center gap-1 rounded-lg bg-emerald-600/20 px-2.5 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-600/30"
+                  className="flex items-center gap-1 rounded-xl bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300"
                 >
-                  <ShieldCheck size={14} /> Safe Check-in
+                  <ShieldCheck size={14} /> I’m Safe
                 </button>
                 <button
                   type="button"
                   onClick={() => setPollModalOpen(true)}
-                  className="flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-900"
+                  title="Create Poll"
+                  className="flex h-8 w-8 items-center justify-center rounded-xl text-neutral-600 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800"
                 >
-                  <BarChart2 size={14} /> Poll
+                  <BarChart2 size={16} />
                 </button>
                 <button
                   type="button"
                   onClick={openBatchInvite}
-                  className="flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-900"
+                  title="Invite Friends"
+                  className="flex h-8 w-8 items-center justify-center rounded-xl text-neutral-600 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800"
                 >
-                  <UserPlus size={14} /> Invite
+                  <UserPlus size={16} />
                 </button>
                 <button
                   type="button"
                   onClick={() => setInfoOpen(true)}
-                  className="flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-blue-300 hover:bg-slate-900"
+                  title="Family Info & Members"
+                  className="flex h-8 w-8 items-center justify-center rounded-xl text-neutral-600 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800"
                 >
-                  <Settings2 size={14} /> Info
+                  <Settings2 size={16} />
                 </button>
               </div>
             </div>
 
+            {isAdmin && detail.requests.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs dark:border-amber-900/40 dark:bg-amber-950/25">
+                <span className="font-bold text-amber-800 dark:text-amber-300">Join requests:</span>
+                {detail.requests.map((r) => (
+                  <div key={r.user_id} className="flex items-center gap-1 rounded-xl bg-white px-2.5 py-1 shadow-sm dark:bg-neutral-900">
+                    <span className="font-semibold text-neutral-900 dark:text-white">{r.display_name}</span>
+                    <button type="button" onClick={() => handleRequest(r.user_id, 'approve')} className="text-emerald-600">
+                      <Check size={14} />
+                    </button>
+                    <button type="button" onClick={() => handleRequest(r.user_id, 'reject')} className="text-red-500">
+                      <X size={14} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
             {pinnedMsg && (
-              <div className="flex items-center justify-between border-b border-slate-800 bg-blue-950/30 px-4 py-1.5 text-xs text-blue-200">
-                <span className="truncate">
-                  <Pin size={12} className="mr-1 inline" /> Pinned: {pinnedMsg.type === 'poll' ? 'Family Poll' : pinnedMsg.content}
+              <div className="flex items-center justify-between border-b border-blue-200 bg-blue-50/90 px-4 py-2 text-xs text-blue-800 dark:border-blue-900/50 dark:bg-blue-950/40 dark:text-blue-200">
+                <span className="flex items-center gap-1.5 truncate">
+                  <Pin size={12} /> <strong>Pinned:</strong> {pinnedMsg.content}
                 </span>
                 {isAdmin && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await apiRequest(`/api/families/${detail.family.id}/messages/${pinnedMsg.id}/pin`, { method: 'POST' });
-                      loadDetail(detail.family.id);
-                    }}
-                    className="text-[11px] text-slate-400 hover:text-white"
-                  >
+                  <button type="button" onClick={() => pinMessage(pinnedMsg.id, true)} className="text-[11px] font-semibold hover:underline">
                     Unpin
                   </button>
                 )}
               </div>
             )}
 
-            {detail.requests.length > 0 && (
-              <div className="border-b border-slate-800 bg-amber-950/20 p-3">
-                <div className="mb-1.5 text-xs font-bold text-amber-300">
-                  Pending Join Requests ({detail.requests.length})
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {detail.requests.map((r) => (
-                    <div key={r.user_id} className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs">
-                      <span>{r.display_name}</span>
-                      <button type="button" onClick={() => handleRequest(r.user_id, 'approve')} className="text-emerald-400">
-                        <Check size={14} />
-                      </button>
-                      <button type="button" onClick={() => handleRequest(r.user_id, 'reject')} className="text-red-400">
-                        <X size={14} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="lc-scroll flex-1 space-y-3 overflow-y-auto p-4">
+            <div className="lc-scroll flex-1 space-y-3 overflow-y-auto bg-neutral-50/50 p-4 dark:bg-neutral-950">
               {detail.messages.map((m) => {
+                if (m.is_deleted) return null;
                 const mine = m.sender_id === myUserId;
                 let pollData: { question: string; options: Array<{ id: string; text: string; votes: string[] }> } | null = null;
-                if (m.type === 'poll' && !m.is_deleted) {
+                if (m.type === 'poll') {
                   try {
                     pollData = JSON.parse(m.content);
                   } catch {}
                 }
-                const totalVotes = pollData ? pollData.options.reduce((sum, o) => sum + o.votes.length, 0) : 0;
 
                 return (
-                  <div key={m.id} className={`group flex flex-col ${mine ? 'items-end' : 'items-start'}`}>
-                    <div className="mb-0.5 flex items-center gap-2 text-[11px] text-slate-400">
-                      <span>{m.sender_name} ({m.sender_role})</span>
-                      {!m.is_deleted && (
-                        <span className="hidden gap-1.5 group-hover:inline-flex">
-                          {isAdmin && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await apiRequest(`/api/families/${detail.family.id}/messages/${m.id}/pin`, { method: 'POST' });
-                                loadDetail(detail.family.id);
-                              }}
-                              title="Pin / Unpin"
-                              className="hover:text-blue-300"
-                            >
-                              <Pin size={11} />
-                            </button>
-                          )}
-                          {(mine || isAdmin) && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await apiRequest(`/api/families/${detail.family.id}/messages/${m.id}`, { method: 'DELETE' });
-                                loadDetail(detail.family.id);
-                              }}
-                              title="Delete for everyone"
-                              className="hover:text-red-400"
-                            >
-                              <Trash2 size={11} />
-                            </button>
-                          )}
-                          {!mine && (
-                            <button
-                              type="button"
-                              onClick={() => setReportMsgId(m.id)}
-                              title="Report anonymously"
-                              className="hover:text-amber-400"
-                            >
-                              <Flag size={11} />
-                            </button>
-                          )}
-                        </span>
-                      )}
-                    </div>
-
-                    {m.is_deleted ? (
-                      <div className="rounded-2xl border border-slate-800 bg-slate-900/50 px-3.5 py-2 text-xs italic text-slate-500">
-                        {m.content}
-                      </div>
-                    ) : pollData ? (
-                      <div className="w-72 rounded-2xl border border-slate-700 bg-slate-900 p-3.5 text-xs text-white">
-                        <div className="font-bold text-blue-300">Poll: {pollData.question}</div>
-                        <div className="mt-2.5 space-y-2">
-                          {pollData.options.map((opt) => {
-                            const voted = opt.votes.includes(myUserId);
-                            const pct = totalVotes ? Math.round((opt.votes.length / totalVotes) * 100) : 0;
-                            return (
+                  <div key={m.id} className={`flex flex-col ${mine ? 'items-end' : 'items-start'}`}>
+                    <div className="group max-w-[82%]">
+                      <div
+                        className={`rounded-2xl px-4 py-2.5 shadow-sm ${
+                          m.type === 'safe_checkin'
+                            ? 'border border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                            : mine
+                              ? 'bg-blue-600 text-white'
+                              : 'border border-neutral-200 bg-white text-neutral-900 dark:border-neutral-800 dark:bg-neutral-900 dark:text-white'
+                        }`}
+                      >
+                        {!mine && (
+                          <div className="mb-0.5 text-[10px] font-bold text-blue-600 dark:text-blue-400">
+                            {m.sender_name} {m.sender_role !== 'member' ? `(${m.sender_role})` : ''}
+                          </div>
+                        )}
+                        {m.type === 'safe_checkin' ? (
+                          <div className="flex items-center gap-1.5 text-sm font-semibold">
+                            <ShieldCheck size={16} /> {m.content || "I'm Safe!"}
+                          </div>
+                        ) : pollData ? (
+                          <div className="space-y-2">
+                            <div className="text-sm font-bold">{pollData.question}</div>
+                            {pollData.options.map((opt) => (
                               <button
                                 key={opt.id}
                                 type="button"
                                 onClick={() => votePoll(m.id, opt.id)}
-                                className={`relative w-full overflow-hidden rounded-xl border px-3 py-2 text-left ${
-                                  voted ? 'border-blue-500 bg-blue-950/40' : 'border-slate-700 bg-slate-950'
+                                className={`flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-xs font-semibold ${
+                                  mine
+                                    ? 'bg-white/15 hover:bg-white/25'
+                                    : 'bg-neutral-100 hover:bg-blue-50 dark:bg-neutral-800 dark:hover:bg-blue-950/50'
                                 }`}
                               >
-                                <div className="absolute inset-y-0 left-0 bg-blue-600/20" style={{ width: `${pct}%` }} />
-                                <div className="relative flex justify-between font-semibold">
-                                  <span>{opt.text}</span>
-                                  <span>{opt.votes.length} ({pct}%)</span>
-                                </div>
+                                <span>{opt.text}</span>
+                                <span>{opt.votes?.length || 0}</span>
                               </button>
-                            );
-                          })}
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="whitespace-pre-wrap text-sm">{m.content}</p>
+                        )}
+                        <div className="mt-1 text-right text-[10px] opacity-65">
+                          {new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                         </div>
-                        <div className="mt-2 text-[10px] text-slate-500">{totalVotes} total vote(s)</div>
                       </div>
-                    ) : (
-                      <div
-                        className={`max-w-[78%] rounded-2xl px-3.5 py-2 text-sm ${
-                          m.type === 'safe_checkin'
-                            ? 'border border-emerald-500/40 bg-emerald-950/60 text-emerald-100'
-                            : mine
-                              ? 'bg-blue-600 text-white'
-                              : 'bg-slate-800 text-slate-100'
-                        }`}
-                      >
-                        {m.content}
+
+                      <div className={`mt-1 hidden items-center gap-1 group-hover:flex ${mine ? 'justify-end' : 'justify-start'}`}>
+                        {isAdmin && (
+                          <button type="button" onClick={() => pinMessage(m.id, Boolean(m.is_pinned))} className="rounded-md bg-white p-1 text-neutral-600 shadow dark:bg-neutral-800 dark:text-neutral-300" title="Pin">
+                            <Pin size={12} />
+                          </button>
+                        )}
+                        {!mine && (
+                          <button type="button" onClick={() => setReportMsgId(m.id)} className="rounded-md bg-white p-1 text-amber-600 shadow dark:bg-neutral-800" title="Report anonymously">
+                            <Flag size={12} />
+                          </button>
+                        )}
+                        {(mine || isAdmin) && (
+                          <button type="button" onClick={() => deleteMessage(m.id)} className="rounded-md bg-white p-1 text-red-600 shadow dark:bg-neutral-800" title="Delete">
+                            <Trash2 size={12} />
+                          </button>
+                        )}
                       </div>
-                    )}
+                    </div>
                   </div>
                 );
               })}
             </div>
 
-            <form onSubmit={(e) => sendMessage(e, false)} className="flex gap-2 border-t border-slate-800 p-3">
+            <form onSubmit={(e) => sendMessage(e, false)} className="flex items-center gap-2 border-t border-neutral-200 bg-white px-3 py-2.5 dark:border-neutral-800 dark:bg-neutral-900">
               <input
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
-                placeholder={
-                  detail.family.only_admins_can_send && !isAdmin
-                    ? 'Only Family admins can post right now...'
-                    : 'Message your Family...'
-                }
-                disabled={Boolean(detail.family.only_admins_can_send && !isAdmin)}
-                className="flex-1 rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 text-sm text-white outline-none focus:border-blue-500 disabled:opacity-50"
+                placeholder="Write a message to Family..."
+                className="min-w-0 flex-1 rounded-2xl border border-neutral-200 bg-neutral-50 px-4 py-2 text-sm text-neutral-900 focus:border-blue-500 focus:outline-none dark:border-neutral-700 dark:bg-neutral-950 dark:text-white"
               />
-              <button
-                type="submit"
-                disabled={Boolean(detail.family.only_admins_can_send && !isAdmin)}
-                className="flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
-              >
-                <Send size={15} /> Send
+              <button type="submit" disabled={!draft.trim()} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-white shadow-md shadow-blue-500/20 disabled:opacity-50">
+                <Send size={16} />
               </button>
             </form>
+
+            <FamilyInfoDrawer
+              open={infoOpen}
+              myUserId={myUserId}
+              family={detail.family}
+              myRole={detail.myMember.role}
+              members={detail.members}
+              onClose={() => setInfoOpen(false)}
+              onRefresh={() => loadDetail(selectedFamilyId)}
+              onLeaveFamily={leaveFamily}
+            />
           </>
         ) : (
-          <div className="flex flex-1 flex-col items-center justify-center p-8 text-center text-slate-400">
-            <KeyRound size={36} className="mb-3 text-indigo-400" />
-            <h3 className="text-base font-bold text-white">Create or Join a Family Group</h3>
-            <p className="mt-1 max-w-sm text-xs">
-              Private groups support up to 5,000 members with polls, batch invites, and privacy protections above 50 members.
+          <div className="flex flex-1 flex-col items-center justify-center bg-neutral-50/50 p-8 text-center dark:bg-neutral-950">
+            <div className="flex h-16 w-16 items-center justify-center rounded-3xl bg-blue-100 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400">
+              <Users size={30} />
+            </div>
+            <h3 className="mt-4 text-lg font-bold text-neutral-900 dark:text-white">Your Family Space</h3>
+            <p className="mt-1 max-w-xs text-xs text-neutral-500 dark:text-neutral-400">
+              Create or join a Family group for safety check-ins, polls, and private group chat for up to 5,000 members.
             </p>
           </div>
         )}
       </div>
 
-      {detail && (
-        <FamilyInfoDrawer
-          open={infoOpen}
-          myUserId={myUserId}
-          family={detail.family}
-          myRole={detail.myMember.role}
-          members={detail.members}
-          onClose={() => setInfoOpen(false)}
-          onRefresh={() => loadDetail(detail.family.id)}
-          onLeaveFamily={leaveFamily}
-        />
-      )}
-
+      {/* Poll Modal */}
       {pollModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <form onSubmit={submitPoll} className="w-full max-w-sm space-y-3 rounded-2xl border border-slate-700 bg-slate-950 p-5">
-            <h3 className="text-sm font-bold text-white">Create Family Poll</h3>
-            <input
-              required
-              value={pollQuestion}
-              onChange={(e) => setPollQuestion(e.target.value)}
-              placeholder="Ask your family..."
-              className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white"
-            />
-            <div className="space-y-1.5">
-              {pollOptions.map((opt, idx) => (
-                <input
-                  key={idx}
-                  required
-                  value={opt}
-                  onChange={(e) => setPollOptions((prev) => prev.map((v, i) => (i === idx ? e.target.value : v)))}
-                  placeholder={`Option ${idx + 1}`}
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-white"
-                />
-              ))}
-              {pollOptions.length < 6 && (
-                <button type="button" onClick={() => setPollOptions((p) => [...p, ''])} className="text-xs font-semibold text-blue-400">
-                  + Add option
-                </button>
-              )}
-            </div>
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <form onSubmit={submitPoll} className="w-full max-w-sm space-y-3 rounded-3xl border border-neutral-200 bg-white p-5 shadow-2xl dark:border-neutral-800 dark:bg-neutral-900">
+            <h3 className="text-sm font-bold text-neutral-900 dark:text-white">Create Family Poll</h3>
+            <input required value={pollQuestion} onChange={(e) => setPollQuestion(e.target.value)} placeholder="Ask a question..." className="w-full rounded-2xl border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-900 dark:border-neutral-700 dark:bg-neutral-950 dark:text-white" />
+            {pollOptions.map((opt, idx) => (
+              <input key={idx} required value={opt} onChange={(e) => setPollOptions((prev) => prev.map((v, i) => (i === idx ? e.target.value : v)))} placeholder={`Option ${idx + 1}`} className="w-full rounded-2xl border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-900 dark:border-neutral-700 dark:bg-neutral-950 dark:text-white" />
+            ))}
+            {pollOptions.length < 4 && (
+              <button type="button" onClick={() => setPollOptions((prev) => [...prev, ''])} className="text-xs font-semibold text-blue-600">+ Add option</button>
+            )}
             <div className="flex gap-2">
-              <button type="button" onClick={() => setPollModalOpen(false)} className="flex-1 rounded-xl border border-slate-700 py-2 text-xs">
-                Cancel
-              </button>
-              <button type="submit" className="flex-1 rounded-xl bg-blue-600 py-2 text-xs font-semibold text-white">
-                Post Poll
-              </button>
+              <button type="button" onClick={() => setPollModalOpen(false)} className="flex-1 rounded-2xl border border-neutral-200 py-2 text-xs font-semibold text-neutral-600 dark:border-neutral-700 dark:text-neutral-300">Cancel</button>
+              <button type="submit" className="flex-1 rounded-2xl bg-blue-600 py-2 text-xs font-bold text-white">Post Poll</button>
             </div>
           </form>
         </div>
       )}
 
+      {/* Invite Modal */}
       {inviteModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="w-full max-w-sm space-y-3 rounded-2xl border border-slate-700 bg-slate-950 p-5">
-            <h3 className="text-sm font-bold text-white">Invite Mutual Friends (max 10/batch, 50/day)</h3>
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-sm space-y-3 rounded-3xl border border-neutral-200 bg-white p-5 shadow-2xl dark:border-neutral-800 dark:bg-neutral-900">
+            <h3 className="text-sm font-bold text-neutral-900 dark:text-white">Invite Mutual Friends (max 10)</h3>
             <div className="max-h-52 space-y-1.5 overflow-y-auto">
-              {mutualFriends.length === 0 ? (
-                <p className="text-xs text-slate-400">No mutual friends available to invite right now.</p>
-              ) : (
-                mutualFriends.map((u) => {
-                  const checked = selectedInviteIds.includes(u.id);
-                  return (
-                    <label key={u.id} className="flex items-center gap-2 rounded-xl bg-slate-900 px-3 py-2 text-xs text-white">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() =>
-                          setSelectedInviteIds((prev) =>
-                            checked ? prev.filter((id) => id !== u.id) : prev.length < 10 ? [...prev, u.id] : prev
-                          )
-                        }
-                      />
-                      <span>{u.display_name} (@{u.username})</span>
-                    </label>
-                  );
-                })
-              )}
+              {mutualFriends.map((f) => {
+                const checked = selectedInviteIds.includes(f.id);
+                return (
+                  <label key={f.id} className="flex cursor-pointer items-center gap-2 rounded-xl bg-neutral-50 p-2 text-xs dark:bg-neutral-950">
+                    <input type="checkbox" checked={checked} onChange={() => setSelectedInviteIds((prev) => (checked ? prev.filter((id) => id !== f.id) : [...prev, f.id]))} className="accent-blue-600" />
+                    <span className="font-semibold text-neutral-900 dark:text-white">{f.display_name}</span>
+                  </label>
+                );
+              })}
             </div>
             <div className="flex gap-2">
-              <button type="button" onClick={() => setInviteModalOpen(false)} className="flex-1 rounded-xl border border-slate-700 py-2 text-xs">
-                Cancel
-              </button>
-              <button type="button" onClick={sendBatchInvites} disabled={selectedInviteIds.length === 0} className="flex-1 rounded-xl bg-blue-600 py-2 text-xs font-semibold text-white disabled:opacity-50">
-                Send Invites ({selectedInviteIds.length})
-              </button>
+              <button type="button" onClick={() => setInviteModalOpen(false)} className="flex-1 rounded-2xl border border-neutral-200 py-2 text-xs font-semibold text-neutral-600 dark:border-neutral-700 dark:text-neutral-300">Cancel</button>
+              <button type="button" onClick={sendBatchInvites} className="flex-1 rounded-2xl bg-blue-600 py-2 text-xs font-bold text-white">Send Invites</button>
             </div>
           </div>
         </div>
       )}
 
-      {reportMsgId && detail && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              await apiRequest(`/api/families/${detail.family.id}/messages/${reportMsgId}/report`, {
-                method: 'POST',
-                body: { category: 'harassment', details: reportDetails }
-              });
-              setReportMsgId(null);
-              setReportDetails('');
-              setNotice('Anonymous Family message report submitted to safety moderators.');
-            }}
-            className="w-full max-w-sm space-y-3 rounded-2xl border border-slate-700 bg-slate-950 p-5"
-          >
-            <h3 className="text-sm font-bold text-white">Anonymous Message Report</h3>
-            <p className="text-xs text-slate-400">Your identity is never shown to the group or message author.</p>
-            <textarea
-              rows={3}
-              value={reportDetails}
-              onChange={(e) => setReportDetails(e.target.value)}
-              placeholder="Explain the policy concern..."
-              className="w-full rounded-xl border border-slate-800 bg-slate-900 p-2.5 text-xs text-white"
-            />
+      {/* Anonymous Report Modal */}
+      {reportMsgId && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <form onSubmit={submitAnonymousReport} className="w-full max-w-sm space-y-3 rounded-3xl border border-neutral-200 bg-white p-5 shadow-2xl dark:border-neutral-800 dark:bg-neutral-900">
+            <h3 className="text-sm font-bold text-neutral-900 dark:text-white">Anonymous Message Report</h3>
+            <p className="text-xs text-neutral-500">Your identity will not be shared with the message sender.</p>
+            <textarea required rows={3} value={reportDetails} onChange={(e) => setReportDetails(e.target.value)} placeholder="Describe why this message violates Family rules..." className="w-full rounded-2xl border border-neutral-200 bg-neutral-50 p-3 text-xs text-neutral-900 dark:border-neutral-700 dark:bg-neutral-950 dark:text-white" />
             <div className="flex gap-2">
-              <button type="button" onClick={() => setReportMsgId(null)} className="flex-1 rounded-xl border border-slate-700 py-2 text-xs">
-                Cancel
-              </button>
-              <button type="submit" className="flex-1 rounded-xl bg-red-600 py-2 text-xs font-semibold text-white">
-                Submit Report
-              </button>
+              <button type="button" onClick={() => setReportMsgId(null)} className="flex-1 rounded-2xl border border-neutral-200 py-2 text-xs font-semibold text-neutral-600 dark:border-neutral-700 dark:text-neutral-300">Cancel</button>
+              <button type="submit" className="flex-1 rounded-2xl bg-amber-500 py-2 text-xs font-bold text-neutral-950">Report Anonymously</button>
             </div>
           </form>
         </div>

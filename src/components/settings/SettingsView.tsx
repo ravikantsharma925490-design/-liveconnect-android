@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   Globe
 } from 'lucide-react';
+import { startRegistration } from '@simplewebauthn/browser';
 import { apiRequest } from '../../lib/api';
 import type { Profile } from '../../lib/types';
 import { BUBBLE_STYLES } from '../../lib/chatBubbles';
@@ -24,6 +25,11 @@ import {
   OfficialSocialHandlesCard,
   StepUpConfirmModal
 } from './SecurityExtraPanels';
+import {
+  playNotificationSound,
+  setMessageAlertsEnabledCache,
+  setSoundAlertsEnabledCache
+} from '../../lib/soundAlerts';
 
 export function SettingsView({
   profile,
@@ -59,20 +65,76 @@ export function SettingsView({
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [passkeyName, setPasskeyName] = useState('Web Browser Passkey');
-  const [notifPrefs, setNotifPrefs] = useState({ messages: true, calls: true, follows: true, families: true });
+  const [notifPrefs, setNotifPrefs] = useState({
+    messages: true,
+    calls: true,
+    follows: true,
+    families: true,
+    announcements: true,
+    soundEnabled: true
+  });
+  const [browserNotifStatus, setBrowserNotifStatus] = useState<string>(() =>
+    typeof window !== 'undefined' && typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
+  );
   const [langModalOpen, setLangModalOpen] = useState(false);
   const [stepUpState, setStepUpState] = useState<{ title: string; run: () => Promise<void> | void } | null>(null);
   const [feedback, setFeedback] = useState('');
+  const [feedbackError, setFeedbackError] = useState('');
 
   const loadAll = async () => {
     try {
-      const [blkRes, secRes] = await Promise.all([
+      const [blkRes, secRes, prefRes] = await Promise.all([
         apiRequest<{ blockedUsers: Array<Record<string, any>> }>('/api/blocks'),
-        apiRequest<any>('/api/security/state')
+        apiRequest<any>('/api/security/state'),
+        apiRequest<{
+          preferences: {
+            messages: boolean;
+            calls: boolean;
+            follows: boolean;
+            families: boolean;
+            announcements: boolean;
+            soundEnabled: boolean;
+          };
+        }>('/api/notifications/preferences')
       ]);
       setBlockedUsers(blkRes.blockedUsers || []);
       setSecState(secRes);
+      if (prefRes?.preferences) {
+        setNotifPrefs(prefRes.preferences);
+        setSoundAlertsEnabledCache(prefRes.preferences.soundEnabled);
+        setMessageAlertsEnabledCache(prefRes.preferences.messages);
+      }
     } catch {}
+  };
+
+  const updateNotifPref = async (key: keyof typeof notifPrefs, value: boolean) => {
+    const previous = notifPrefs;
+    const next = { ...notifPrefs, [key]: value };
+    setNotifPrefs(next);
+    setFeedback('');
+    setFeedbackError('');
+    if (key === 'soundEnabled') setSoundAlertsEnabledCache(value);
+    if (key === 'messages') setMessageAlertsEnabledCache(value);
+    try {
+      const res = await apiRequest<{ preferences: typeof notifPrefs }>('/api/notifications/preferences', {
+        method: 'PUT',
+        body: next
+      });
+      if (res?.preferences) {
+        setNotifPrefs(res.preferences);
+        setSoundAlertsEnabledCache(res.preferences.soundEnabled);
+        setMessageAlertsEnabledCache(res.preferences.messages);
+      }
+      if (key === 'soundEnabled' && value) {
+        playNotificationSound();
+      }
+      setFeedback('Notification preference saved.');
+    } catch (err) {
+      setNotifPrefs(previous);
+      setSoundAlertsEnabledCache(previous.soundEnabled);
+      setMessageAlertsEnabledCache(previous.messages);
+      setFeedbackError(err instanceof Error ? err.message : 'Unable to save notification preference');
+    }
   };
 
   useEffect(() => {
@@ -116,34 +178,33 @@ export function SettingsView({
   };
 
   const registerPasskey = async () => {
-    let label = passkeyName;
-    try {
-      if (window.PublicKeyCredential && navigator.credentials?.create) {
-        const challenge = new Uint8Array(16);
-        crypto.getRandomValues(challenge);
-        const userIdBytes = new Uint8Array(16);
-        crypto.getRandomValues(userIdBytes);
-        await navigator.credentials.create({
-          publicKey: {
-            challenge,
-            rp: { name: 'LiveConnect' },
-            user: {
-              id: userIdBytes,
-              name: profile?.username || 'liveconnect_user',
-              displayName: profile?.display_name || 'LiveConnect User'
-            },
-            pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
-            timeout: 15000
-          }
-        });
-        label = `${passkeyName} (WebAuthn)`;
-      }
-    } catch {
-      // Fallback to labeled browser passkey registration if WebAuthn prompt dismissed/unsupported
+    setFeedback('');
+    setFeedbackError('');
+    const label = passkeyName.trim() || 'Browser Passkey';
+    if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials?.create) {
+      setFeedbackError('Passkeys (WebAuthn) are not supported by this browser or context (HTTPS required).');
+      return;
     }
-    await apiRequest('/api/security/passkeys/register', { method: 'POST', body: { name: label } });
-    setFeedback('Passkey registered.');
-    loadAll();
+    try {
+      const optRes = await apiRequest<{ ok: boolean; challengeId: string; options: any }>(
+        '/api/security/passkeys/register/options',
+        { method: 'POST' }
+      );
+      const attResp = await startRegistration({ optionsJSON: optRes.options });
+      await apiRequest('/api/security/passkeys/register', {
+        method: 'POST',
+        body: {
+          challengeId: optRes.challengeId,
+          response: attResp,
+          name: label
+        }
+      });
+      setFeedback('Passkey verified and registered!');
+      loadAll();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Passkey registration cancelled or failed';
+      setFeedbackError(msg);
+    }
   };
 
   const currentLang = getLanguageEntry(languageCode);
@@ -178,6 +239,11 @@ export function SettingsView({
         {feedback && (
           <div className="mb-4 rounded-xl border border-blue-500/30 bg-blue-950/30 px-3.5 py-2 text-xs text-blue-200">
             {feedback}
+          </div>
+        )}
+        {feedbackError && (
+          <div className="mb-4 rounded-xl border border-red-500/40 bg-red-950/40 px-3.5 py-2 text-xs text-red-200">
+            {feedbackError}
           </div>
         )}
 
@@ -297,13 +363,49 @@ export function SettingsView({
         {section === 'notifications' && (
           <div className="space-y-3">
             <h2 className="text-lg font-bold text-white">Notification Preferences</h2>
-            {(['messages', 'calls', 'follows', 'families'] as const).map((k) => (
-              <label key={k} className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/70 p-4 capitalize">
-                <span className="text-sm font-semibold text-white">{k} Notifications</span>
+            <p className="text-xs text-slate-400">Saved to your account and synced across Web sessions.</p>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+              <div>
+                <div className="text-sm font-semibold text-white">Browser Push Alerts</div>
+                <div className="text-xs text-slate-400">
+                  Status: <span className="capitalize text-blue-300">{browserNotifStatus}</span>
+                </div>
+              </div>
+              {browserNotifStatus !== 'unsupported' && browserNotifStatus !== 'granted' && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const status = await Notification.requestPermission();
+                      setBrowserNotifStatus(status);
+                      if (status === 'granted') playNotificationSound();
+                    } catch {}
+                  }}
+                  className="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white"
+                >
+                  Allow Browser Alerts
+                </button>
+              )}
+            </div>
+
+            {([
+              { key: 'messages', label: 'Direct & Group Messages', desc: 'Alert on new chat messages and mentions.' },
+              { key: 'calls', label: 'Calls & Missed Calls', desc: 'Alert for incoming and missed audio/video calls.' },
+              { key: 'follows', label: 'Follows & Requests', desc: 'Alert on new followers and private follow requests.' },
+              { key: 'families', label: 'Family Groups', desc: 'Alert for Family messages, check-ins, and polls.' },
+              { key: 'announcements', label: 'Official Announcements', desc: 'Updates from LiveConnect Support & Moderation.' },
+              { key: 'soundEnabled', label: 'Sound Alerts (WebAudio Chime)', desc: 'Play subtle chime for incoming messages and alerts.' }
+            ] as const).map((item) => (
+              <label key={item.key} className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+                <div>
+                  <div className="text-sm font-semibold text-white">{item.label}</div>
+                  <div className="text-xs text-slate-400">{item.desc}</div>
+                </div>
                 <input
                   type="checkbox"
-                  checked={notifPrefs[k]}
-                  onChange={(e) => setNotifPrefs((p) => ({ ...p, [k]: e.target.checked }))}
+                  checked={notifPrefs[item.key]}
+                  onChange={(e) => updateNotifPref(item.key, e.target.checked)}
                   className="h-4 w-4 accent-blue-600"
                 />
               </label>

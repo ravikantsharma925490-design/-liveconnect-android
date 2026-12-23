@@ -22,6 +22,7 @@ import { apiRequest } from '../../lib/api';
 import type { Profile } from '../../lib/types';
 import { USER_REPORT_CATEGORIES } from '../../lib/reportCategories';
 import { ProfileQrModal } from './ProfileQrModal';
+import { getCurrentLocationSafe, readDeviceContactsSafe } from '../../lib/capacitorPlugins';
 
 export function FindFriendsView({
   myProfile,
@@ -83,14 +84,10 @@ export function FindFriendsView({
   const matchContacts = async (phonesList?: string[]) => {
     let list = phonesList;
     if (!list) {
-      if ((navigator as any).contacts?.select) {
-        try {
-          const picked = await (navigator as any).contacts.select(['tel'], { multiple: true });
-          const pickedPhones = picked.flatMap((c: any) => c.tel || []).filter(Boolean);
-          if (pickedPhones.length) list = pickedPhones;
-        } catch {}
-      }
-      if (!list) {
+      const nativeOrPickerPhones = await readDeviceContactsSafe();
+      if (nativeOrPickerPhones.length) {
+        list = nativeOrPickerPhones;
+      } else {
         list = contactsInput
           .split(/[\n,;]+/)
           .map((s) => s.trim())
@@ -113,28 +110,27 @@ export function FindFriendsView({
     setNearbyUsers(res.users || []);
   };
 
-  const detectBrowserLocation = () => {
-    if (!navigator.geolocation) {
-      setNotice('Geolocation unavailable — enter your city name manually.');
+  const detectBrowserLocation = async () => {
+    const coords = await getCurrentLocationSafe(10000);
+    if (!coords) {
+      setNotice('Location unavailable or denied — enter your city name manually.');
+      await loadNearby(cityInput);
       return;
     }
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        try {
-          const geo = await fetch(
-            `https://nominatim.openstreetmap.org/reverse?format=json&lat=${pos.coords.latitude}&lon=${pos.coords.longitude}`
-          ).then((r) => r.json());
-          const detected = geo?.address?.city || geo?.address?.town || geo?.address?.state || '';
-          if (detected) {
-            setCityInput(detected);
-            await loadNearby(detected);
-          }
-        } catch {
-          loadNearby(cityInput);
-        }
-      },
-      () => loadNearby(cityInput)
-    );
+    try {
+      const geo = await fetch(
+        `https://nominatim.openstreetmap.org/reverse?format=json&lat=${encodeURIComponent(String(coords.latitude))}&lon=${encodeURIComponent(String(coords.longitude))}`
+      ).then((r) => r.json());
+      const detected = geo?.address?.city || geo?.address?.town || geo?.address?.state || '';
+      if (detected) {
+        setCityInput(detected);
+        await loadNearby(detected);
+        return;
+      }
+    } catch {
+      // Fallback to current cityInput
+    }
+    await loadNearby(cityInput);
   };
 
   const dismissSuggestion = async (uid: string) => {
@@ -480,20 +476,19 @@ export function ProfileView({
 
   const uploadAvatar = async (file: File | undefined) => {
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const up = await apiRequest<{ url: string }>('/api/media/upload', {
-        method: 'POST',
-        body: { dataBase64: String(reader.result || ''), mimeType: file.type, fileName: file.name }
-      });
+    setSavedMsg('');
+    try {
+      const { uploadMediaFile } = await import('../../lib/mediaUpload');
+      const up = await uploadMediaFile({ file, fileName: file.name, category: 'profile' });
       const res = await apiRequest<{ profile: Profile }>('/api/profiles/me', {
         method: 'PATCH',
         body: { avatarUrl: up.url }
       });
       onProfileUpdated(res.profile);
       setSavedMsg('Profile photo updated!');
-    };
-    reader.readAsDataURL(file);
+    } catch (err) {
+      setSavedMsg(err instanceof Error ? err.message : 'Profile photo upload failed.');
+    }
   };
 
   const saveProfile = async (e: React.FormEvent) => {

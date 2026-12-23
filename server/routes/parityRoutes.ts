@@ -12,6 +12,18 @@ import {
   upsertProfile,
   type DbProfileRow
 } from '../db';
+import {
+  deleteFromB2,
+  deleteFromCloudinary,
+  isB2Configured,
+  isCloudinaryConfigured,
+  MEDIA_CATEGORY_LIMITS,
+  normalizeMediaCategory,
+  signCloudinaryUpload,
+  uploadBufferToB2,
+  uploadBufferToCloudinary,
+  validateMimeForCategory
+} from '../mediaStorage';
 import { buildUserBundle, cleanUsername, createNotificationRecord, nowIso, requireAuth, type AuthedRequest } from '../middleware';
 
 export const parityRouter = Router();
@@ -99,51 +111,251 @@ parityRouter.post('/auth/onboarding/complete', requireAuth, (req: AuthedRequest,
   res.json({ ok: true, ...buildUserBundle(refreshedUser) });
 });
 
-// ---------- MEDIA UPLOAD & SERVING ----------
+// ---------- CLOUD MEDIA SIGNING, UPLOAD (CLOUDINARY + B2), & DELETE ----------
 
-parityRouter.post('/media/upload', requireAuth, (req: AuthedRequest, res) => {
-  const dataBase64 = String(req.body?.dataBase64 || '').trim();
-  const mimeType = String(req.body?.mimeType || 'application/octet-stream').trim().slice(0, 120);
-  const fileName = String(req.body?.fileName || 'upload.bin').trim().slice(0, 120);
-
-  if (!dataBase64) {
-    res.status(400).json({ error: 'No media data supplied' });
+function handleMediaSign(req: AuthedRequest, res: any) {
+  const category = normalizeMediaCategory(
+    req.body?.category ?? req.query?.category ?? req.body?.mediaType ?? req.query?.mediaType,
+    String(req.body?.mimeType ?? req.query?.mimeType ?? '')
+  );
+  const meta = MEDIA_CATEGORY_LIMITS[category];
+  const declaredSize = Number(req.body?.fileSize ?? req.query?.fileSize ?? 0);
+  if (Number.isFinite(declaredSize) && declaredSize > meta.maxBytes) {
+    res.status(413).json({
+      error: `${category.replace(/_/g, ' ')} exceeds the ${meta.label} limit`
+    });
     return;
   }
-  const cleanB64 = dataBase64.includes(',') ? dataBase64.split(',').pop() || '' : dataBase64;
-  const buf = Buffer.from(cleanB64, 'base64');
-  if (!buf.length || buf.length > 8 * 1024 * 1024) {
-    res.status(400).json({ error: 'Media file must be under 8 MB' });
+  if (!isCloudinaryConfigured()) {
+    res.json({
+      ok: false,
+      provider: isB2Configured() ? 'b2' : 'unavailable',
+      maxBytes: meta.maxBytes,
+      maxLabel: meta.label
+    });
     return;
   }
-
-  const id = `med_${generateId().replace(/-/g, '').slice(0, 16)}`;
-  const ext = path.extname(fileName) || (mimeType.includes('png') ? '.png' : mimeType.includes('jpeg') ? '.jpg' : mimeType.includes('webm') ? '.webm' : '.bin');
-  const destPath = path.join(UPLOADS_DIR, `${id}${ext.replace(/[^a-zA-Z0-9.]/g, '')}`);
-  fs.writeFileSync(destPath, buf);
-
-  db.prepare(
-    `INSERT INTO media_files (id, mime_type, file_name, size, file_path, created_at) VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(id, mimeType, fileName, buf.length, destPath, nowIso());
-
-  res.status(201).json({
+  const signed = signCloudinaryUpload(category);
+  res.json({
     ok: true,
-    id,
-    url: `/api/media/${id}`,
-    mimeType,
-    size: buf.length
+    provider: 'cloudinary',
+    category,
+    ...signed
   });
+}
+
+parityRouter.get('/media/sign', requireAuth, handleMediaSign);
+parityRouter.post('/media/sign', requireAuth, handleMediaSign);
+
+parityRouter.post('/media/upload', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    let buf: Buffer;
+    let mimeType: string;
+    let fileName: string;
+    let rawCategory: unknown;
+
+    if (Buffer.isBuffer(req.body)) {
+      buf = req.body;
+      mimeType = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim().slice(0, 120);
+      fileName = decodeURIComponent(String(req.headers['x-file-name'] || 'upload.bin')).slice(0, 120);
+      rawCategory = req.headers['x-media-category'] || req.query?.category;
+    } else {
+      const dataBase64 = String(req.body?.dataBase64 || req.body?.data || '').trim();
+      mimeType = String(req.body?.mimeType || 'application/octet-stream').trim().slice(0, 120);
+      fileName = String(req.body?.fileName || 'upload.bin').trim().slice(0, 120);
+      rawCategory = req.body?.category ?? req.body?.mediaType;
+      if (!dataBase64) {
+        res.status(400).json({ error: 'No media data supplied' });
+        return;
+      }
+      const cleanB64 = dataBase64.includes(',') ? dataBase64.split(',').pop() || '' : dataBase64;
+      buf = Buffer.from(cleanB64, 'base64');
+    }
+
+    const category = normalizeMediaCategory(rawCategory, mimeType);
+    const limitMeta = MEDIA_CATEGORY_LIMITS[category];
+
+    if (!buf.length) {
+      res.status(400).json({ error: 'Uploaded media file is empty' });
+      return;
+    }
+    if (!validateMimeForCategory(category, mimeType)) {
+      res.status(400).json({ error: `Unsupported MIME type "${mimeType}" for ${category}` });
+      return;
+    }
+    if (buf.length > limitMeta.maxBytes) {
+      res.status(413).json({
+        error: `${category.replace(/_/g, ' ')} must be under ${limitMeta.label} (${Math.ceil(buf.length / (1024 * 1024))} MB supplied)`
+      });
+      return;
+    }
+
+    const id = `med_${generateId().replace(/-/g, '').slice(0, 16)}`;
+    let url = '';
+    let cloudinaryPublicId: string | null = null;
+    let b2FileId: string | null = null;
+    let b2FileName: string | null = null;
+    let filePath = '';
+    let storageProvider = 'none';
+
+    if (isCloudinaryConfigured()) {
+      try {
+        const cloudRes = await uploadBufferToCloudinary({ buffer: buf, mimeType, fileName, category });
+        url = cloudRes.url;
+        cloudinaryPublicId = cloudRes.publicId;
+        storageProvider = 'cloudinary';
+      } catch (err) {
+        if (!isB2Configured()) {
+          throw err;
+        }
+      }
+    }
+
+    if (!url && isB2Configured()) {
+      const b2Res = await uploadBufferToB2({ buffer: buf, mimeType, fileName, category });
+      url = b2Res.url;
+      b2FileId = b2Res.fileId;
+      b2FileName = b2Res.fileName;
+      storageProvider = 'backblaze_b2';
+    }
+
+    if (!url) {
+      if (process.env.NODE_ENV === 'production') {
+        res.status(503).json({
+          error: 'Cloud media storage (Cloudinary or Backblaze B2) is required in production so uploads persist across redeploys.'
+        });
+        return;
+      }
+      const ext =
+        path.extname(fileName) ||
+        (mimeType.includes('png') ? '.png' : mimeType.includes('jpeg') ? '.jpg' : mimeType.includes('webm') ? '.webm' : '.bin');
+      filePath = path.join(UPLOADS_DIR, `${id}${ext.replace(/[^a-zA-Z0-9.]/g, '')}`);
+      fs.writeFileSync(filePath, buf);
+      url = `/api/media/${id}`;
+      storageProvider = 'local_dev_fallback';
+    }
+
+    db.prepare(
+      `INSERT INTO media_files (id, mime_type, file_name, size, file_path, cloudinary_public_id, b2_file_id, b2_file_name, remote_url, category, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, mimeType, fileName, buf.length, filePath, cloudinaryPublicId, b2FileId, b2FileName, url, category, nowIso());
+
+    res.status(201).json({
+      ok: true,
+      id,
+      url,
+      category,
+      provider: storageProvider,
+      cloudinary_public_id: cloudinaryPublicId,
+      b2_file_id: b2FileId,
+      b2_file_name: b2FileName,
+      mimeType,
+      size: buf.length
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Media upload failed'
+    });
+  }
+});
+
+parityRouter.post('/media/delete', requireAuth, async (req: AuthedRequest, res) => {
+  const mediaId = String(req.body?.id || req.body?.mediaId || '').trim();
+  const publicId = String(req.body?.publicId || req.body?.cloudinary_public_id || '').trim();
+  const b2FileId = String(req.body?.b2FileId || req.body?.b2_file_id || '').trim();
+  const b2FileName = String(req.body?.b2FileName || req.body?.b2_file_name || '').trim();
+  const resourceType = String(req.body?.resourceType || 'image').trim();
+
+  let dbRow: { id: string; file_path: string; cloudinary_public_id: string | null; b2_file_id: string | null; b2_file_name: string | null; category: string | null } | undefined;
+  if (mediaId) {
+    dbRow = db.prepare('SELECT id, file_path, cloudinary_public_id, b2_file_id, b2_file_name, category FROM media_files WHERE id = ?').get(mediaId) as typeof dbRow;
+  } else if (publicId) {
+    dbRow = db.prepare('SELECT id, file_path, cloudinary_public_id, b2_file_id, b2_file_name, category FROM media_files WHERE cloudinary_public_id = ?').get(publicId) as typeof dbRow;
+  }
+
+  const resolvedPublicId = publicId || dbRow?.cloudinary_public_id || '';
+  const resolvedB2Id = b2FileId || dbRow?.b2_file_id || '';
+  const resolvedB2Name = b2FileName || dbRow?.b2_file_name || '';
+
+  if (resolvedPublicId) {
+    await deleteFromCloudinary(resolvedPublicId, resourceType).catch(() => {});
+  }
+  if (resolvedB2Id && resolvedB2Name) {
+    await deleteFromB2(resolvedB2Id, resolvedB2Name).catch(() => {});
+  }
+  if (dbRow?.file_path && fs.existsSync(dbRow.file_path)) {
+    const resolvedFile = path.resolve(dbRow.file_path);
+    if (resolvedFile.startsWith(path.resolve(UPLOADS_DIR) + path.sep)) {
+      fs.unlinkSync(resolvedFile);
+    }
+  }
+  if (dbRow?.id) {
+    db.prepare('DELETE FROM media_files WHERE id = ?').run(dbRow.id);
+  }
+
+  res.json({ ok: true, deleted: true });
 });
 
 parityRouter.get('/media/:id', (req, res) => {
-  const row = db.prepare('SELECT mime_type, file_path FROM media_files WHERE id = ?').get(String(req.params.id)) as
-    | { mime_type: string; file_path: string }
+  const row = db
+    .prepare('SELECT mime_type, file_path, remote_url FROM media_files WHERE id = ?')
+    .get(String(req.params.id)) as
+    | { mime_type: string; file_path: string; remote_url: string | null }
     | undefined;
-  if (!row || !fs.existsSync(row.file_path)) {
+  if (!row) {
+    res.status(404).end();
+    return;
+  }
+  if (row.remote_url && /^https?:\/\//i.test(row.remote_url)) {
+    res.redirect(302, row.remote_url);
+    return;
+  }
+  if (!row.file_path || !fs.existsSync(row.file_path)) {
     res.status(404).end();
     return;
   }
   res.type(row.mime_type).sendFile(path.resolve(row.file_path));
+});
+
+// ---------- WEBRTC STUN / TURN ICE CREDENTIALS ----------
+
+parityRouter.get('/webrtc/turn', requireAuth, (req: AuthedRequest, res) => {
+  const me = req.authUser!.id;
+  const ttlSeconds = 12 * 60 * 60;
+  const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' }
+  ];
+
+  const turnUrls = (process.env.TURN_URLS || process.env.TURN_URL || '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+
+  if (turnUrls.length > 0) {
+    const sharedSecret = (process.env.TURN_SHARED_SECRET || '').trim();
+    const staticUser = (process.env.TURN_USERNAME || '').trim();
+    const staticCred = (process.env.TURN_CREDENTIAL || process.env.TURN_PASSWORD || '').trim();
+
+    if (sharedSecret) {
+      const expiresUnix = Math.floor(Date.now() / 1000) + ttlSeconds;
+      const username = `${expiresUnix}:${me}`;
+      const credential = crypto.createHmac('sha1', sharedSecret).update(username).digest('base64');
+      iceServers.push({ urls: turnUrls, username, credential });
+    } else if (staticUser && staticCred) {
+      iceServers.push({ urls: turnUrls, username: staticUser, credential: staticCred });
+    } else {
+      iceServers.push({ urls: turnUrls });
+    }
+  }
+
+  res.json({
+    ok: true,
+    ttlSeconds,
+    turnConfigured: turnUrls.length > 0,
+    iceServers
+  });
 });
 
 // ---------- GROUP CHATS, SETTINGS, PINNING, CLEAR ----------

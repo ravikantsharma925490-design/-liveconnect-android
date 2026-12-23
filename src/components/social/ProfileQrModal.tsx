@@ -1,40 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { QrCode, ScanLine, Copy, Share2, X, Camera, Check, Search } from 'lucide-react';
+import QRCode from 'qrcode';
+import jsQR from 'jsqr';
+import { QrCode, ScanLine, Copy, Share2, X, Camera, Check, Search, Upload } from 'lucide-react';
 import { apiRequest } from '../../lib/api';
+import { shareContentSafe } from '../../lib/capacitorPlugins';
 import type { Profile } from '../../lib/types';
-
-function buildQrMatrix(seedStr: string, size = 21): boolean[][] {
-  let h = 2166136261;
-  for (let i = 0; i < seedStr.length; i++) {
-    h ^= seedStr.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  const grid: boolean[][] = Array.from({ length: size }, () => Array(size).fill(false));
-  const drawFinder = (r0: number, c0: number) => {
-    for (let r = 0; r < 7; r++) {
-      for (let c = 0; c < 7; c++) {
-        const edge = r === 0 || r === 6 || c === 0 || c === 6;
-        const inner = r >= 2 && r <= 4 && c >= 2 && c <= 4;
-        grid[r0 + r][c0 + c] = edge || inner;
-      }
-    }
-  };
-  drawFinder(0, 0);
-  drawFinder(0, size - 7);
-  drawFinder(size - 7, 0);
-
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      const inFinder =
-        (r < 8 && c < 8) || (r < 8 && c >= size - 8) || (r >= size - 8 && c < 8);
-      if (inFinder) continue;
-      h ^= (r * 31 + c * 17 + 7) >>> 0;
-      h = Math.imul(h, 16777619);
-      grid[r][c] = (h & 1) === 1;
-    }
-  }
-  return grid;
-}
 
 export function ProfileQrModal({
   open,
@@ -55,18 +25,31 @@ export function ProfileQrModal({
   const [foundUser, setFoundUser] = useState<Profile | null>(null);
   const [scanError, setScanError] = useState('');
   const [cameraActive, setCameraActive] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [scannerEngine, setScannerEngine] = useState<'barcode' | 'jsqr' | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab, open]);
 
   const stopCamera = () => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
     setCameraActive(false);
+    setScannerEngine(null);
   };
 
   useEffect(() => {
@@ -78,11 +61,40 @@ export function ProfileQrModal({
 
   const deepLink = useMemo(() => {
     const uname = myProfile?.username || 'user';
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://live-connect-qh01.onrender.com';
+    const origin =
+      typeof window !== 'undefined' && window.location.origin.startsWith('http')
+        ? window.location.origin
+        : 'https://live-connect-qh01.onrender.com';
     return `${origin}/?u=${encodeURIComponent(uname)}`;
   }, [myProfile?.username]);
 
-  const matrix = useMemo(() => buildQrMatrix(`liveconnect://user/@${myProfile?.username || 'guest'}`), [myProfile?.username]);
+  const qrPayload = useMemo(
+    () => `liveconnect://user/@${myProfile?.username || 'guest'}`,
+    [myProfile?.username]
+  );
+
+  useEffect(() => {
+    if (!open || !myProfile) return;
+    let active = true;
+    QRCode.toDataURL(qrPayload, {
+      errorCorrectionLevel: 'M',
+      margin: 2,
+      width: 320,
+      color: {
+        dark: '#0f172a',
+        light: '#ffffff'
+      }
+    })
+      .then((url) => {
+        if (active) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (active) setQrDataUrl('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, myProfile, qrPayload]);
 
   const lookupUsername = async (rawValue: string) => {
     setScanError('');
@@ -108,37 +120,142 @@ export function ProfileQrModal({
     }
   };
 
+  const decodeFrameWithJsQr = (video: HTMLVideoElement): string | null => {
+    const width = video.videoWidth;
+    const height = video.videoHeight;
+    if (!width || !height) return null;
+    if (!canvasRef.current) {
+      canvasRef.current = document.createElement('canvas');
+    }
+    const canvas = canvasRef.current;
+    const maxDim = 640;
+    const scale = Math.min(1, maxDim / Math.max(width, height));
+    canvas.width = Math.max(1, Math.floor(width * scale));
+    canvas.height = Math.max(1, Math.floor(height * scale));
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const decoded = jsQR(imageData.data, imageData.width, imageData.height, {
+      inversionAttempts: 'attemptBoth'
+    });
+    return decoded?.data || null;
+  };
+
   const startScanner = async () => {
     setScanError('');
+    setFoundUser(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setScanError('Camera API unavailable. Upload a QR screenshot or enter a @username below.');
+      return;
+    }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } }
+      });
       streamRef.current = stream;
       setCameraActive(true);
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play().catch(() => {});
       }
+
       const BD = (window as any).BarcodeDetector;
       if (BD) {
-        const detector = new BD({ formats: ['qr_code'] });
-        const tick = async () => {
-          if (!streamRef.current || !videoRef.current) return;
-          try {
-            const codes = await detector.detect(videoRef.current);
-            if (codes?.length && codes[0].rawValue) {
-              stopCamera();
-              lookupUsername(codes[0].rawValue);
-              return;
-            }
-          } catch {}
-          if (streamRef.current) requestAnimationFrame(tick);
-        };
-        requestAnimationFrame(tick);
-      } else {
-        setScanError('Camera preview active. Enter or paste a scanned @username below if BarcodeDetector is unsupported.');
+        try {
+          const supported = typeof BD.getSupportedFormats === 'function' ? await BD.getSupportedFormats() : ['qr_code'];
+          if (supported.includes('qr_code')) {
+            const detector = new BD({ formats: ['qr_code'] });
+            setScannerEngine('barcode');
+            const tickBarcode = async () => {
+              if (!streamRef.current || !videoRef.current) return;
+              try {
+                const codes = await detector.detect(videoRef.current);
+                if (codes?.length && codes[0].rawValue) {
+                  stopCamera();
+                  lookupUsername(codes[0].rawValue);
+                  return;
+                }
+              } catch {
+                // Fall back to jsQR for this frame if native detector fails
+                const fallback = decodeFrameWithJsQr(videoRef.current);
+                if (fallback) {
+                  stopCamera();
+                  lookupUsername(fallback);
+                  return;
+                }
+              }
+              if (streamRef.current) {
+                rafRef.current = requestAnimationFrame(tickBarcode);
+              }
+            };
+            rafRef.current = requestAnimationFrame(tickBarcode);
+            return;
+          }
+        } catch {
+          // Proceed to jsQR fallback
+        }
       }
+
+      // Cross-browser jsQR frame decoder fallback (Firefox, Safari, WebViews)
+      setScannerEngine('jsqr');
+      let lastCheck = 0;
+      const tickJsQr = (ts: number) => {
+        if (!streamRef.current || !videoRef.current) return;
+        if (ts - lastCheck >= 140) {
+          lastCheck = ts;
+          const decoded = decodeFrameWithJsQr(videoRef.current);
+          if (decoded) {
+            stopCamera();
+            lookupUsername(decoded);
+            return;
+          }
+        }
+        rafRef.current = requestAnimationFrame(tickJsQr);
+      };
+      rafRef.current = requestAnimationFrame(tickJsQr);
     } catch {
-      setScanError('Camera access unavailable. Enter or paste a @username / profile link below.');
+      setScanError('Camera access denied or unavailable. Upload a QR image or enter a @username below.');
+    }
+  };
+
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setScanError('');
+    setFoundUser(null);
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.decoding = 'async';
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('Image load failed'));
+        img.src = objectUrl;
+      });
+      const canvas = document.createElement('canvas');
+      const maxDim = 1024;
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      canvas.width = Math.max(1, Math.floor(img.width * scale));
+      canvas.height = Math.max(1, Math.floor(img.height * scale));
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('Canvas unavailable');
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const result = jsQR(imageData.data, imageData.width, imageData.height, {
+        inversionAttempts: 'attemptBoth'
+      });
+      if (!result?.data) {
+        setScanError('No valid QR code detected in that image. Try a clearer crop or enter @username.');
+        return;
+      }
+      setLookupInput(result.data);
+      await lookupUsername(result.data);
+    } catch {
+      setScanError('Could not read the selected image.');
+    } finally {
+      URL.revokeObjectURL(objectUrl);
     }
   };
 
@@ -152,7 +269,12 @@ export function ProfileQrModal({
             <QrCode size={18} className="text-blue-400" />
             <h3 className="text-base font-bold">Profile QR &amp; Scanner</h3>
           </div>
-          <button type="button" onClick={onClose} aria-label="Close" className="rounded-lg p-1 text-slate-400 hover:text-white">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="rounded-lg p-1 text-slate-400 hover:text-white"
+          >
             <X size={18} />
           </button>
         </div>
@@ -180,15 +302,18 @@ export function ProfileQrModal({
 
         {tab === 'my_qr' && myProfile && (
           <div className="mt-4 flex flex-col items-center text-center">
-            <div className="rounded-2xl bg-white p-4 shadow-lg">
-              <svg viewBox="0 0 21 21" className="h-44 w-44">
-                <rect width="21" height="21" fill="#ffffff" />
-                {matrix.map((row, r) =>
-                  row.map((on, c) =>
-                    on ? <rect key={`${r}-${c}`} x={c} y={r} width={1} height={1} fill="#0f172a" /> : null
-                  )
-                )}
-              </svg>
+            <div className="rounded-2xl bg-white p-3 shadow-lg">
+              {qrDataUrl ? (
+                <img
+                  src={qrDataUrl}
+                  alt={`QR code for @${myProfile.username}`}
+                  className="h-48 w-48 rounded-lg"
+                />
+              ) : (
+                <div className="flex h-48 w-48 items-center justify-center text-xs text-slate-500">
+                  Generating QR code...
+                </div>
+              )}
             </div>
             <div className="mt-3 text-base font-bold text-white">{myProfile.display_name}</div>
             <div className="text-xs text-blue-400">@{myProfile.username}</div>
@@ -209,12 +334,15 @@ export function ProfileQrModal({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  if (navigator.share) {
-                    navigator.share({ title: `${myProfile.display_name} on LiveConnect`, url: deepLink }).catch(() => {});
-                  } else {
-                    navigator.clipboard?.writeText(deepLink).catch(() => {});
+                onClick={async () => {
+                  const res = await shareContentSafe({
+                    title: `${myProfile.display_name} on LiveConnect`,
+                    text: `Connect with @${myProfile.username} on LiveConnect`,
+                    url: deepLink
+                  });
+                  if (res.method === 'clipboard') {
                     setCopied(true);
+                    setTimeout(() => setCopied(false), 2000);
                   }
                 }}
                 className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-blue-600 py-2 text-xs font-semibold text-white"
@@ -229,7 +357,15 @@ export function ProfileQrModal({
           <div className="mt-4 space-y-3">
             {cameraActive ? (
               <div className="relative overflow-hidden rounded-xl border border-blue-500/40 bg-black">
-                <video ref={videoRef} className="h-48 w-full object-cover" muted playsInline />
+                <video ref={videoRef} className="h-52 w-full object-cover" muted playsInline />
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <div className="h-32 w-32 rounded-xl border-2 border-blue-400/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]" />
+                </div>
+                {scannerEngine && (
+                  <span className="absolute bottom-2 left-2 rounded-md bg-black/70 px-2 py-0.5 text-[10px] text-blue-300">
+                    {scannerEngine === 'barcode' ? 'Live Scanner' : 'jsQR Scanner'}
+                  </span>
+                )}
                 <button
                   type="button"
                   onClick={stopCamera}
@@ -239,13 +375,31 @@ export function ProfileQrModal({
                 </button>
               </div>
             ) : (
-              <button
-                type="button"
-                onClick={startScanner}
-                className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-slate-700 bg-slate-900/70 py-5 text-xs font-semibold text-blue-300 hover:bg-slate-900"
-              >
-                <Camera size={16} /> Open Camera QR Scanner
-              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={startScanner}
+                  className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-700 bg-slate-900/70 py-4 text-xs font-semibold text-blue-300 hover:bg-slate-900"
+                >
+                  <Camera size={18} />
+                  <span>Live Camera</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-700 bg-slate-900/70 py-4 text-xs font-semibold text-emerald-300 hover:bg-slate-900"
+                >
+                  <Upload size={18} />
+                  <span>Upload QR Image</span>
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={handleImageUpload}
+                />
+              </div>
             )}
 
             <form
@@ -261,7 +415,10 @@ export function ProfileQrModal({
                 placeholder="Paste QR link or @username..."
                 className="flex-1 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white"
               />
-              <button type="submit" className="flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-2 text-xs font-semibold text-white">
+              <button
+                type="submit"
+                className="flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-2 text-xs font-semibold text-white"
+              >
                 <Search size={13} /> Find
               </button>
             </form>
