@@ -2,12 +2,15 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,19 +34,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AdminPanelSettings
-import androidx.compose.material.icons.outlined.DarkMode
-import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.LightMode
-import androidx.compose.material.icons.outlined.MonitorHeart
-import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Notifications
-import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.SupportAgent
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,49 +53,45 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.R
-import com.example.data.CheckState
-import com.example.data.model.SocialHandleItem
-import com.example.i18n.LanguageCatalog
-import com.example.i18n.t
-import com.example.ui.components.BrandLogo
-import com.example.ui.components.EmptyState
-import com.example.ui.components.LoadingSkeletonList
-import com.example.ui.components.ToastHost
-import com.example.ui.profile.EditProfileModal
-import com.example.ui.profile.ProfileTabContent
-import com.example.data.model.ConversationItem
-import com.example.data.model.MuteDuration
+import androidx.compose.ui.unit.sp
+import com.example.data.model.AnnouncementItem
 import com.example.data.model.CallRecord
 import com.example.data.model.CallType
+import com.example.data.model.ConversationItem
+import com.example.data.model.FamilyInviteItem
+import com.example.data.model.FamilySummary
+import com.example.data.model.MuteDuration
+import com.example.data.model.SocialHandleItem
 import com.example.data.model.SocialUserCard
+import com.example.i18n.LanguageCatalog
+import com.example.i18n.t
 import com.example.ui.calls.CallsTabScreen
 import com.example.ui.calls.CallsUiState
 import com.example.ui.chat.ChatUiState
 import com.example.ui.chat.MessagesTabScreen
-import com.example.data.model.AnnouncementItem
-import com.example.data.model.FamilyInviteItem
-import com.example.data.model.FamilySummary
+import com.example.ui.components.BrandLogo
+import com.example.ui.components.EmptyState
+import com.example.ui.components.LoadingSkeletonList
+import com.example.ui.components.ToastHost
 import com.example.ui.family.FamilyTabScreen
 import com.example.ui.family.FamilyUiState
 import com.example.ui.notifications.NotificationsUiState
 import com.example.ui.notifications.PushPermissionBanner
+import com.example.ui.profile.EditProfileModal
+import com.example.ui.profile.ProfileTabContent
 import com.example.ui.social.SearchTabScreen
 import com.example.ui.social.SocialUiState
 import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusSuccess
-import com.example.ui.theme.StatusWarning
 
 @Composable
 fun LiveConnectShell(
@@ -116,6 +106,12 @@ fun LiveConnectShell(
     onOpenEditProfile: () -> Unit,
     onCloseEditProfile: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenSettingsPage: (String?) -> Unit = { onOpenSettings() },
+    onUpdatePrivacy: (Boolean, Boolean, Boolean) -> Unit = { _, _, _ -> },
+    onSignOut: () -> Unit = {},
+    onOpenSupportTickets: (String?) -> Unit = {},
+    blockedCount: Int = socialState.blockedUsers.size,
+    strikeCount: Int = 0,
     onOpenAddFriends: () -> Unit = {},
     onSearchQueryChange: (String) -> Unit = {},
     onRefreshSearch: () -> Unit = {},
@@ -185,14 +181,7 @@ fun LiveConnectShell(
         onSelectTab(LiveConnectTab.Messages)
     }
 
-    val overallStatusColor = when {
-        state.status.sqlite.state == CheckState.Error ||
-            state.status.firestore.state == CheckState.Error -> StatusError
-        state.status.sqlite.state == CheckState.Ready &&
-            state.status.firestore.state == CheckState.Ready &&
-            state.status.backendApi.state == CheckState.Ready -> StatusSuccess
-        else -> StatusWarning
-    }
+    val unreadSecurityAlerts = state.securityAlerts.count { !it.isRead }
 
     val tabContent: @Composable () -> Unit = {
         AnimatedContent(
@@ -274,14 +263,25 @@ fun LiveConnectShell(
                         socialHandles = state.socialHandles,
                         followCounts = socialState.myCounts,
                         verificationStatus = socialState.latestVerification?.status,
+                        isDarkTheme = state.isDarkTheme,
+                        languageCode = state.languageCode,
+                        blockedCount = blockedCount,
+                        unreadSecurityAlerts = unreadSecurityAlerts,
+                        strikeCount = strikeCount,
                         onOpenEditProfile = onOpenEditProfile,
                         onOpenSettings = onOpenSettings,
+                        onOpenSettingsPage = onOpenSettingsPage,
+                        onOpenLanguagePicker = onOpenLanguagePicker,
+                        onToggleTheme = onToggleTheme,
+                        onUpdatePrivacy = onUpdatePrivacy,
                         onOpenFollowers = { onOpenMyFollows(0) },
                         onOpenFollowing = { onOpenMyFollows(1) },
                         onOpenRequests = { onOpenMyFollows(2) },
                         onOpenShareQr = onOpenMyShareQr,
                         onOpenVerification = onOpenVerification,
-                        onSaveSocialHandles = onSaveSocialHandles
+                        onOpenSupportTickets = { onOpenSupportTickets(null) },
+                        onSaveSocialHandles = onSaveSocialHandles,
+                        onSignOut = onSignOut
                     )
                 }
                 else -> {
@@ -313,49 +313,41 @@ fun LiveConnectShell(
                     modifier = Modifier.fillMaxHeight()
                 ) {
                     Spacer(modifier = Modifier.height(14.dp))
-                    BrandLogo(size = 38.dp)
+                    BrandLogo(size = 40.dp)
                     Spacer(modifier = Modifier.height(20.dp))
                     LiveConnectTab.entries.forEach { tab ->
                         val selected = state.selectedTab == tab
                         val label = t(tab.labelKey, tab.fallbackLabel)
+                        val badgeCount = when (tab) {
+                            LiveConnectTab.Messages -> chatState.unreadBadgeTotal
+                            LiveConnectTab.Calls -> callsState.missedBadgeCount
+                            LiveConnectTab.Family -> familyState.unreadBadgeTotal + familyState.pendingInvites.size
+                            else -> 0
+                        }
                         NavigationRailItem(
                             selected = selected,
                             onClick = { onSelectTab(tab) },
                             icon = {
-                                if (tab == LiveConnectTab.Messages && chatState.unreadBadgeTotal > 0) {
-                                    BadgedBox(badge = { Badge { Text("${chatState.unreadBadgeTotal.coerceAtMost(99)}") } }) {
-                                        Icon(
-                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = label
-                                        )
-                                    }
-                                } else if (tab == LiveConnectTab.Calls && callsState.missedBadgeCount > 0) {
-                                    BadgedBox(badge = { Badge(containerColor = StatusError) { Text("${callsState.missedBadgeCount.coerceAtMost(99)}") } }) {
-                                        Icon(
-                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = label
-                                        )
-                                    }
-                                } else if (tab == LiveConnectTab.Family && (familyState.unreadBadgeTotal + familyState.pendingInvites.size) > 0) {
-                                    val total = familyState.unreadBadgeTotal + familyState.pendingInvites.size
-                                    BadgedBox(badge = { Badge { Text("${total.coerceAtMost(99)}") } }) {
-                                        Icon(
-                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = label
-                                        )
-                                    }
-                                } else {
-                                    Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = label
-                                    )
-                                }
+                                NavTabIcon(
+                                    tab = tab,
+                                    selected = selected,
+                                    label = label,
+                                    badgeCount = badgeCount
+                                )
                             },
-                            label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            label = {
+                                Text(
+                                    label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             colors = NavigationRailItemDefaults.colors(
-                                selectedIconColor = MaterialTheme.colorScheme.primary,
+                                selectedIconColor = MaterialTheme.colorScheme.onPrimary,
                                 selectedTextColor = MaterialTheme.colorScheme.primary,
-                                indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                indicatorColor = MaterialTheme.colorScheme.primary,
                                 unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                 unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
                             ),
@@ -368,11 +360,24 @@ fun LiveConnectShell(
                         modifier = Modifier.width(36.dp).padding(vertical = 8.dp)
                     )
                     IconButton(
+                        onClick = onOpenLanguagePicker,
+                        modifier = Modifier.testTag("rail_language_button")
+                    ) {
+                        Text(
+                            text = LanguageCatalog.flagFor(state.languageCode),
+                            fontSize = 18.sp
+                        )
+                    }
+                    IconButton(
                         onClick = onOpenNotifications,
                         modifier = Modifier.testTag("rail_notifications_button")
                     ) {
                         if (notificationsState.unreadCount > 0) {
-                            BadgedBox(badge = { Badge { Text("${notificationsState.unreadCount.coerceAtMost(99)}") } }) {
+                            BadgedBox(badge = {
+                                Badge(containerColor = StatusError, contentColor = Color.White) {
+                                    Text("${notificationsState.unreadCount.coerceAtMost(99)}")
+                                }
+                            }) {
                                 Icon(
                                     imageVector = Icons.Outlined.Notifications,
                                     contentDescription = t("nav.notifications", "Notifications"),
@@ -389,61 +394,6 @@ fun LiveConnectShell(
                             )
                         }
                     }
-                    IconButton(
-                        onClick = onOpenOfficialChat,
-                        modifier = Modifier.testTag("rail_official_chat_button")
-                    ) {
-                        if (officialUnreadCount > 0) {
-                            BadgedBox(badge = { Badge { Text("${officialUnreadCount.coerceAtMost(99)}") } }) {
-                                Icon(
-                                    imageVector = Icons.Outlined.SupportAgent,
-                                    contentDescription = t("nav.official", "Official Chat"),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                        } else {
-                            Icon(
-                                imageVector = Icons.Outlined.SupportAgent,
-                                contentDescription = t("nav.official", "Official Chat"),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                    }
-                    IconButton(
-                        onClick = onOpenLanguagePicker,
-                        modifier = Modifier.testTag("rail_language_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Language,
-                            contentDescription = t("settings.language", "App Language"),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onToggleTheme,
-                        modifier = Modifier.testTag("rail_theme_toggle_button")
-                    ) {
-                        Icon(
-                            imageVector = if (state.isDarkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
-                            contentDescription = stringResource(id = R.string.cd_toggle_theme),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onOpenSettings,
-                        modifier = Modifier.testTag("rail_settings_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Settings,
-                            contentDescription = t("settings.title", "Settings"),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
                     if (showAdminButton) {
                         IconButton(
                             onClick = onOpenAdminPanel,
@@ -457,26 +407,26 @@ fun LiveConnectShell(
                             )
                         }
                     }
+                    IconButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.testTag("rail_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = t("settings.title", "Settings"),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                     Spacer(modifier = Modifier.height(8.dp))
                 }
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     ShellTopBar(
-                        activeTab = state.selectedTab,
-                        isDarkTheme = state.isDarkTheme,
                         languageCode = state.languageCode,
-                        statusDotColor = overallStatusColor,
                         unreadNotifications = notificationsState.unreadCount,
-                        officialUnreadCount = officialUnreadCount,
-                        showAdminButton = showAdminButton,
                         onOpenNotifications = onOpenNotifications,
-                        onOpenOfficialChat = onOpenOfficialChat,
-                        onOpenAddFriends = onOpenAddFriends,
-                        onOpenLanguagePicker = onOpenLanguagePicker,
-                        onToggleTheme = onToggleTheme,
-                        onOpenStatusSheet = onOpenStatusSheet,
-                        onOpenSettings = onOpenSettings,
-                        onOpenAdminPanel = onOpenAdminPanel
+                        onOpenLanguagePicker = onOpenLanguagePicker
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     if (showPushBanner && !notificationsState.pushBannerDismissed) {
@@ -504,21 +454,10 @@ fun LiveConnectShell(
                             .statusBarsPadding()
                     ) {
                         ShellTopBar(
-                            activeTab = state.selectedTab,
-                            isDarkTheme = state.isDarkTheme,
                             languageCode = state.languageCode,
-                            statusDotColor = overallStatusColor,
                             unreadNotifications = notificationsState.unreadCount,
-                            officialUnreadCount = officialUnreadCount,
-                            showAdminButton = showAdminButton,
                             onOpenNotifications = onOpenNotifications,
-                            onOpenOfficialChat = onOpenOfficialChat,
-                            onOpenAddFriends = onOpenAddFriends,
-                            onOpenLanguagePicker = onOpenLanguagePicker,
-                            onToggleTheme = onToggleTheme,
-                            onOpenStatusSheet = onOpenStatusSheet,
-                            onOpenSettings = onOpenSettings,
-                            onOpenAdminPanel = onOpenAdminPanel
+                            onOpenLanguagePicker = onOpenLanguagePicker
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         if (showPushBanner && !notificationsState.pushBannerDismissed) {
@@ -542,40 +481,32 @@ fun LiveConnectShell(
                             LiveConnectTab.entries.forEach { tab ->
                                 val selected = state.selectedTab == tab
                                 val label = t(tab.labelKey, tab.fallbackLabel)
+                                val badgeCount = when (tab) {
+                                    LiveConnectTab.Messages -> chatState.unreadBadgeTotal
+                                    LiveConnectTab.Calls -> callsState.missedBadgeCount
+                                    LiveConnectTab.Family -> familyState.unreadBadgeTotal + familyState.pendingInvites.size
+                                    else -> 0
+                                }
                                 NavigationBarItem(
                                     selected = selected,
                                     onClick = { onSelectTab(tab) },
                                     icon = {
-                                        if (tab == LiveConnectTab.Messages && chatState.unreadBadgeTotal > 0) {
-                                            BadgedBox(badge = { Badge { Text("${chatState.unreadBadgeTotal.coerceAtMost(99)}") } }) {
-                                                Icon(
-                                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                    contentDescription = label
-                                                )
-                                            }
-                                        } else if (tab == LiveConnectTab.Calls && callsState.missedBadgeCount > 0) {
-                                            BadgedBox(badge = { Badge(containerColor = StatusError) { Text("${callsState.missedBadgeCount.coerceAtMost(99)}") } }) {
-                                                Icon(
-                                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                    contentDescription = label
-                                                )
-                                            }
-                                        } else if (tab == LiveConnectTab.Family && (familyState.unreadBadgeTotal + familyState.pendingInvites.size) > 0) {
-                                            val total = familyState.unreadBadgeTotal + familyState.pendingInvites.size
-                                            BadgedBox(badge = { Badge { Text("${total.coerceAtMost(99)}") } }) {
-                                                Icon(
-                                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                    contentDescription = label
-                                                )
-                                            }
-                                        } else {
-                                            Icon(
-                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                contentDescription = label
-                                            )
-                                        }
+                                        NavTabIcon(
+                                            tab = tab,
+                                            selected = selected,
+                                            label = label,
+                                            badgeCount = badgeCount
+                                        )
                                     },
-                                    label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    label = {
+                                        Text(
+                                            label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
                                     alwaysShowLabel = true,
                                     colors = NavigationBarItemDefaults.colors(
                                         selectedIconColor = MaterialTheme.colorScheme.primary,
@@ -627,54 +558,121 @@ fun LiveConnectShell(
 }
 
 @Composable
-private fun ShellTopBar(
-    activeTab: LiveConnectTab,
-    isDarkTheme: Boolean,
-    languageCode: String,
-    statusDotColor: Color,
-    unreadNotifications: Int,
-    officialUnreadCount: Int,
-    showAdminButton: Boolean,
-    onOpenNotifications: () -> Unit,
-    onOpenOfficialChat: () -> Unit,
-    onOpenAddFriends: () -> Unit,
-    onOpenLanguagePicker: () -> Unit,
-    onToggleTheme: () -> Unit,
-    onOpenStatusSheet: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onOpenAdminPanel: () -> Unit
+private fun NavTabIcon(
+    tab: LiveConnectTab,
+    selected: Boolean,
+    label: String,
+    badgeCount: Int
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
-    val activeLanguage = remember(languageCode) { LanguageCatalog.byCode(languageCode) }
+    val icon = if (selected) tab.selectedIcon else tab.unselectedIcon
+    if (badgeCount > 0) {
+        BadgedBox(
+            badge = {
+                Badge(
+                    containerColor = StatusError,
+                    contentColor = Color.White
+                ) {
+                    Text(
+                        text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        ) {
+            Icon(imageVector = icon, contentDescription = label, modifier = Modifier.size(21.dp))
+        }
+    } else {
+        Icon(imageVector = icon, contentDescription = label, modifier = Modifier.size(21.dp))
+    }
+}
+
+/**
+ * Matches Web AppShell MobileHeader identically:
+ * Blue-600 Radio logo + "LiveConnect" + pulsing emerald "Connected & Live" dot;
+ * Right: Language Flag button + Notifications Bell with red unread badge.
+ */
+@Composable
+private fun ShellTopBar(
+    languageCode: String,
+    unreadNotifications: Int,
+    onOpenNotifications: () -> Unit,
+    onOpenLanguagePicker: () -> Unit
+) {
+    val pulseTransition = rememberInfiniteTransition(label = "live_dot")
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.4f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1000),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "live_alpha"
+    )
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(64.dp)
-            .padding(horizontal = 14.dp),
+            .height(62.dp)
+            .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        BrandLogo(size = 34.dp)
-        Spacer(modifier = Modifier.width(12.dp))
+        BrandLogo(size = 36.dp, cornerRadius = 11.dp)
+        Spacer(modifier = Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = t("app.name", "LiveConnect"),
                 style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .alpha(pulseAlpha)
+                        .clip(CircleShape)
+                        .background(StatusSuccess)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = "Connected & Live",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = StatusSuccess,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        IconButton(
+            onClick = onOpenLanguagePicker,
+            modifier = Modifier.testTag("open_language_button")
+        ) {
             Text(
-                text = t(activeTab.labelKey, activeTab.fallbackLabel),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                text = LanguageCatalog.flagFor(languageCode),
+                fontSize = 19.sp
             )
         }
-        IconButton(onClick = onOpenNotifications, modifier = Modifier.testTag("open_notifications_button")) {
+        IconButton(
+            onClick = onOpenNotifications,
+            modifier = Modifier.testTag("open_notifications_button")
+        ) {
             if (unreadNotifications > 0) {
-                BadgedBox(badge = { Badge { Text("${unreadNotifications.coerceAtMost(99)}") } }) {
+                BadgedBox(
+                    badge = {
+                        Badge(containerColor = StatusError, contentColor = Color.White) {
+                            Text(
+                                text = if (unreadNotifications > 99) "99+" else unreadNotifications.toString(),
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                ) {
                     Icon(
                         imageVector = Icons.Outlined.Notifications,
                         contentDescription = t("nav.notifications", "Notifications"),
@@ -689,118 +687,6 @@ private fun ShellTopBar(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(22.dp)
                 )
-            }
-        }
-        IconButton(onClick = onOpenOfficialChat, modifier = Modifier.testTag("open_official_chat_button")) {
-            if (officialUnreadCount > 0) {
-                BadgedBox(badge = { Badge { Text("${officialUnreadCount.coerceAtMost(99)}") } }) {
-                    Icon(
-                        imageVector = Icons.Outlined.SupportAgent,
-                        contentDescription = t("nav.official", "Official Chat"),
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            } else {
-                Icon(
-                    imageVector = Icons.Outlined.SupportAgent,
-                    contentDescription = t("nav.official", "Official Chat"),
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-        }
-        IconButton(onClick = onToggleTheme, modifier = Modifier.testTag("theme_toggle_button")) {
-            Icon(
-                imageVector = if (isDarkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
-                contentDescription = stringResource(id = R.string.cd_toggle_theme),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(22.dp)
-            )
-        }
-        Box {
-            IconButton(onClick = { menuExpanded = true }, modifier = Modifier.testTag("header_more_button")) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Outlined.MoreVert,
-                        contentDescription = "More options",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(statusDotColor)
-                            .border(1.dp, MaterialTheme.colorScheme.surface, CircleShape)
-                    )
-                }
-            }
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false }
-            ) {
-                DropdownMenuItem(
-                    text = { Text(t("nav.add_friends", "Add Friends")) },
-                    leadingIcon = { Icon(Icons.Outlined.PersonAdd, contentDescription = null) },
-                    onClick = {
-                        menuExpanded = false
-                        onOpenAddFriends()
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text("${t("settings.language", "Language")} (${activeLanguage.nativeName})") },
-                    leadingIcon = { Icon(Icons.Outlined.Language, contentDescription = null) },
-                    onClick = {
-                        menuExpanded = false
-                        onOpenLanguagePicker()
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text(t("common.system_status", "System Status")) },
-                    leadingIcon = {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Outlined.MonitorHeart, contentDescription = null)
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(statusDotColor)
-                            )
-                        }
-                    },
-                    onClick = {
-                        menuExpanded = false
-                        onOpenStatusSheet()
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text(t("settings.title", "Settings")) },
-                    leadingIcon = { Icon(Icons.Outlined.Settings, contentDescription = null) },
-                    onClick = {
-                        menuExpanded = false
-                        onOpenSettings()
-                    }
-                )
-                if (showAdminButton) {
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        text = { Text(t("nav.admin", "Admin Panel"), color = MaterialTheme.colorScheme.primary) },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Outlined.AdminPanelSettings,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onOpenAdminPanel()
-                        }
-                    )
-                }
             }
         }
     }
@@ -822,9 +708,16 @@ private fun PlaceholderTabContent(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                Text(t(tab.labelKey, tab.fallbackLabel), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    t(tab.labelKey, tab.fallbackLabel),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 LoadingSkeletonList(itemCount = 4)
-                androidx.compose.material3.TextButton(onClick = onToggleSkeleton, modifier = Modifier.height(48.dp)) {
+                androidx.compose.material3.TextButton(
+                    onClick = onToggleSkeleton,
+                    modifier = Modifier.height(48.dp)
+                ) {
                     Text("Show placeholder")
                 }
             }
@@ -839,7 +732,11 @@ private fun PlaceholderTabContent(
                     onClick = onToggleSkeleton,
                     modifier = Modifier.height(48.dp).clip(RoundedCornerShape(12.dp)).testTag("toggle_skeleton_preview")
                 ) {
-                    Text("Preview loading skeleton", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "Preview loading skeleton",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }

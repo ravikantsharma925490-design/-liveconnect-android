@@ -53,7 +53,7 @@ import java.time.Instant
 
 data class FoundationUiState(
     val showSplash: Boolean = true,
-    val isDarkTheme: Boolean = true,
+    val isDarkTheme: Boolean = false,
     val languageCode: String = "en",
     val selectedTab: LiveConnectTab = LiveConnectTab.Messages,
     val showStatusSheet: Boolean = false,

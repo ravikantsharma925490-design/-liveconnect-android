@@ -163,7 +163,7 @@ fun IncomingCallModal(
         modifier = Modifier
             .fillMaxSize()
             .background(
-                Brush.verticalGradient(listOf(Color(0xFF0A1024), Color(0xFF03050C)))
+                Brush.verticalGradient(listOf(Color(0xFF0F172A), Color(0xFF0A0A0A)))
             )
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(24.dp)
@@ -277,7 +277,7 @@ fun AudioCallScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(Color(0xFF0E1B3A), Color(0xFF03050C))))
+            .background(Brush.verticalGradient(listOf(Color(0xFF172554), Color(0xFF0A0A0A))))
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(24.dp)
     ) {

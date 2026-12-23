@@ -33,11 +33,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.i18n.t
-import com.example.ui.theme.ElectricCyan
-import com.example.ui.theme.MidnightVoid
-import com.example.ui.theme.SoftSnow
-import com.example.ui.theme.SlateMuted
-import com.example.ui.theme.VividIndigo
+import com.example.ui.theme.BrandBlue
+import com.example.ui.theme.BrandBlueHover
+import com.example.ui.theme.StatusIndigo
 
 @Composable
 fun SplashOverlay(
@@ -72,7 +70,7 @@ fun SplashOverlay(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(MidnightVoid)
+                .background(MaterialTheme.colorScheme.background)
                 .testTag("splash_overlay"),
             contentAlignment = Alignment.Center
         ) {
@@ -80,8 +78,8 @@ fun SplashOverlay(
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            ElectricCyan.copy(alpha = 0.14f),
-                            VividIndigo.copy(alpha = 0.08f),
+                            BrandBlue.copy(alpha = 0.14f),
+                            StatusIndigo.copy(alpha = 0.08f),
                             Color.Transparent
                         ),
                         center = Offset(size.width / 2f, size.height * 0.45f),
@@ -95,7 +93,7 @@ fun SplashOverlay(
                 verticalArrangement = Arrangement.Center
             ) {
                 BrandLogo(
-                    size = 96.dp,
+                    size = 92.dp,
                     cornerRadius = 26.dp,
                     showBorder = false,
                     modifier = Modifier.graphicsLayer {
@@ -107,25 +105,25 @@ fun SplashOverlay(
                 Text(
                     text = t("app.name", "LiveConnect"),
                     style = MaterialTheme.typography.displaySmall,
-                    color = SoftSnow
+                    color = MaterialTheme.colorScheme.onBackground
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = t("app.tagline", "Chat, Video & Audio Calls"),
                     style = MaterialTheme.typography.bodyMedium,
-                    color = SlateMuted
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(40.dp))
                 Canvas(modifier = Modifier.size(28.dp)) {
                     drawArc(
-                        color = ElectricCyan.copy(alpha = 0.18f),
+                        color = BrandBlue.copy(alpha = 0.18f),
                         startAngle = 0f,
                         sweepAngle = 360f,
                         useCenter = false,
                         style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
                     )
                     drawArc(
-                        brush = Brush.sweepGradient(listOf(ElectricCyan, VividIndigo, ElectricCyan)),
+                        brush = Brush.sweepGradient(listOf(BrandBlue, BrandBlueHover, BrandBlue)),
                         startAngle = spinnerAngle,
                         sweepAngle = 100f,
                         useCenter = false,

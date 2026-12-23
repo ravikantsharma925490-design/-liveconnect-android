@@ -93,8 +93,19 @@ import com.example.ui.moderation.HelpCenterPane
 import com.example.ui.notifications.NotificationSettingsPane
 import com.example.ui.screens.FoundationUiState
 import com.example.ui.social.BlockedUsersPane
+import com.example.ui.theme.BrandBlue
+import com.example.ui.theme.StatusError
+import com.example.ui.theme.StatusIndigo
+import com.example.ui.theme.StatusInfo
+import com.example.ui.theme.StatusPink
+import com.example.ui.theme.StatusPurple
 import com.example.ui.theme.StatusSuccess
+import com.example.ui.theme.StatusTeal
 import com.example.ui.theme.StatusWarning
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.sp
 
 /**
  * Settings & Account Security Center.
@@ -216,15 +227,16 @@ fun SettingsScreen(
                     "account" -> t("settings.account", "Account")
                     "security" -> t("settings.security", "Security")
                     "notifications" -> t("settings.notifications", "Notifications")
-                    "privacy" -> t("settings.privacy", "Privacy")
+                    "privacy" -> t("settings.privacy", "Account Privacy")
                     "blocked" -> t("settings.blocked", "Blocked Accounts")
                     "permissions" -> t("settings.permissions", "Device Permissions")
                     "status" -> t("settings.status", "Account Status & Strikes")
                     "help" -> t("settings.help", "Help Center & Legal")
                     "delete" -> t("settings.delete", "Delete Account")
-                    else -> t("settings.title", "Settings")
+                    else -> t("settings.title", "Settings & Privacy")
                 },
-                style = MaterialTheme.typography.titleLarge
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
             )
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -395,31 +407,176 @@ fun SettingsScreen(
                         }
                     }
                     else -> {
-                        SettingsRowCard(Icons.Outlined.ManageAccounts, t("settings.account", "Account"), "Edit profile, Verification, Info, Password, Passkey") { activePage = "account" }
-                        SettingsRowCard(
-                            icon = Icons.Outlined.Security,
-                            title = t("settings.security", "Security"),
-                            subtitle = "Alerts, Devices, 2-Step, Save login, Backup codes",
-                            badgeCount = unreadSecurityAlerts
-                        ) { activePage = "security" }
-                        SettingsRowCard(Icons.Outlined.Notifications, t("settings.notifications", "Notifications"), "Alerts, sounds, mute & DND") { activePage = "notifications" }
-                        SettingsRowCard(Icons.Outlined.Lock, t("settings.privacy", "Privacy"), if (profile.isPrivate) "Private account" else "Public account") { activePage = "privacy" }
-                        ToggleRow(t("settings.appearance", "Appearance & Theme"), if (state.isDarkTheme) "Dark mode (#03050c)" else "Light mode", state.isDarkTheme) { onToggleTheme() }
-                        SettingsRowCard(Icons.Outlined.Language, t("settings.language", "App Language"), LanguageCatalog.byCode(state.languageCode).nativeName) { onOpenLanguagePicker() }
-                        SettingsRowCard(Icons.Outlined.BubbleChart, t("settings.bubble", "Chat Bubble"), "Current: $currentBubbleStyleName") { onOpenBubblePicker() }
-                        SettingsRowCard(Icons.Outlined.Block, t("settings.blocked", "Blocked Accounts"), "Manage and unblock restricted users (${blockedUsers.size})") { activePage = "blocked" }
-                        SettingsRowCard(Icons.Outlined.PermDeviceInformation, t("settings.permissions", "Device Permissions"), "Camera, Microphone, Location, Contacts") { activePage = "permissions" }
-                        SettingsRowCard(Icons.Outlined.Shield, t("settings.status", "Account Status & Strikes"), "Status: ${myModeration.status} · Strikes: ${myModeration.strikeCount}") { activePage = "status" }
-                        SettingsRowCard(Icons.Outlined.HelpOutline, t("settings.help", "Help Center & Legal"), "Support tickets, Privacy & Terms") { activePage = "help" }
-                        if (adminAvailableRole != AdminRole.NONE) {
-                            SettingsRowCard(
-                                Icons.Outlined.AdminPanelSettings,
-                                "Admin Panel",
-                                "Role: ${adminAvailableRole.label} · 6-digit PIN required"
-                            ) { onOpenAdminPanel() }
+                        // Group 1: Top — Account & Security
+                        SettingsGroupCard {
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.ManageAccounts,
+                                iconTint = MaterialTheme.colorScheme.primary,
+                                title = t("settings.account", "Account"),
+                                subtitle = "Account information, password, passkey"
+                            ) { activePage = "account" }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.Security,
+                                iconTint = StatusIndigo,
+                                title = t("settings.security", "Security"),
+                                subtitle = "Security alerts, devices, 2-step, backup codes",
+                                badgeText = if (unreadSecurityAlerts > 0) unreadSecurityAlerts.coerceAtMost(99).toString() else null,
+                                badgeBg = BrandBlue,
+                                badgeTextColor = Color.White
+                            ) { activePage = "security" }
                         }
-                        SettingsRowCard(Icons.Outlined.DeleteForever, t("settings.delete", "Delete Account"), "30-day recovery window", isDestructive = true) { activePage = "delete" }
-                        SettingsRowCard(Icons.Outlined.Logout, t("settings.logout", "Log Out"), "Sign out of this device", isDestructive = true) { showLogoutConfirm = true }
+
+                        // Group 2: PRIVACY & SAFETY
+                        SettingsSectionLabel("PRIVACY & SAFETY")
+                        SettingsGroupCard {
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.Lock,
+                                iconTint = StatusWarning,
+                                title = "Account Privacy",
+                                badgeText = if (profile.isPrivate) "Private" else "Public",
+                                badgeBg = (if (profile.isPrivate) StatusWarning else StatusSuccess).copy(alpha = 0.14f),
+                                badgeTextColor = if (profile.isPrivate) StatusWarning else StatusSuccess
+                            ) { activePage = "privacy" }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.Block,
+                                iconTint = StatusError,
+                                title = t("settings.blocked", "Blocked Accounts"),
+                                badgeText = if (blockedUsers.isNotEmpty()) blockedUsers.size.toString() else null,
+                                badgeBg = StatusError.copy(alpha = 0.14f),
+                                badgeTextColor = StatusError
+                            ) { activePage = "blocked" }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.Shield,
+                                iconTint = StatusSuccess,
+                                title = t("settings.status", "Account Status & Strikes"),
+                                subtitle = "Status: ${myModeration.status} · Strikes: ${myModeration.strikeCount}"
+                            ) { activePage = "status" }
+                            if (!profile.isVerified) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                SettingsGroupRow(
+                                    icon = Icons.Outlined.ManageAccounts,
+                                    iconTint = MaterialTheme.colorScheme.primary,
+                                    title = "Request Verification"
+                                ) { onOpenVerification() }
+                            }
+                        }
+
+                        // Group 3: APP & PREFERENCES
+                        SettingsSectionLabel("APP & PREFERENCES")
+                        SettingsGroupCard {
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.Language,
+                                iconTint = MaterialTheme.colorScheme.primary,
+                                title = t("settings.language", "App Language"),
+                                trailingText = "${LanguageCatalog.flagFor(state.languageCode)} ${LanguageCatalog.byCode(state.languageCode).nativeName}"
+                            ) { onOpenLanguagePicker() }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 58.dp)
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(StatusIndigo.copy(alpha = 0.12f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Outlined.DarkMode, contentDescription = null, tint = StatusIndigo, modifier = Modifier.size(18.dp))
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(t("settings.appearance", "Appearance & Theme"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Text(if (state.isDarkTheme) "Dark mode" else "Light mode", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Switch(checked = state.isDarkTheme, onCheckedChange = { onToggleTheme() })
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.BubbleChart,
+                                iconTint = StatusPink,
+                                title = t("settings.bubble", "Chat Bubble"),
+                                trailingText = currentBubbleStyleName
+                            ) { onOpenBubblePicker() }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.Notifications,
+                                iconTint = StatusInfo,
+                                title = t("settings.notifications", "Notifications")
+                            ) { activePage = "notifications" }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.PermDeviceInformation,
+                                iconTint = StatusPurple,
+                                title = t("settings.permissions", "Device Permissions")
+                            ) { activePage = "permissions" }
+                        }
+
+                        // Group 4: SUPPORT & HELP
+                        SettingsSectionLabel("SUPPORT & HELP")
+                        SettingsGroupCard {
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.HelpOutline,
+                                iconTint = StatusTeal,
+                                title = "Support Tickets"
+                            ) { onOpenSupportTickets(null) }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.HelpOutline,
+                                iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                title = "Help Center, Privacy Policy & Terms"
+                            ) { activePage = "help" }
+                        }
+
+                        // Group 5: ACCOUNT ACTIONS
+                        SettingsSectionLabel("ACCOUNT ACTIONS")
+                        SettingsGroupCard {
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.DeleteForever,
+                                iconTint = StatusError,
+                                title = t("settings.delete", "Delete Account"),
+                                isDestructive = true
+                            ) { activePage = "delete" }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            SettingsGroupRow(
+                                icon = Icons.Outlined.Logout,
+                                iconTint = StatusError,
+                                title = t("settings.logout", "Log Out"),
+                                isDestructive = true
+                            ) { showLogoutConfirm = true }
+                        }
+
+                        // Group 6: OFFICIAL CHANNELS / ADMIN
+                        if (adminAvailableRole != AdminRole.NONE || officialSocialHandles.isNotEmpty()) {
+                            SettingsSectionLabel("OFFICIAL CHANNELS")
+                            SettingsGroupCard {
+                                if (adminAvailableRole != AdminRole.NONE) {
+                                    SettingsGroupRow(
+                                        icon = Icons.Outlined.AdminPanelSettings,
+                                        iconTint = MaterialTheme.colorScheme.primary,
+                                        title = "Admin Panel",
+                                        subtitle = "Role: ${adminAvailableRole.label} · 6-digit PIN required"
+                                    ) { onOpenAdminPanel() }
+                                }
+                                if (officialSocialHandles.isNotEmpty()) {
+                                    if (adminAvailableRole != AdminRole.NONE) {
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                    }
+                                    SettingsGroupRow(
+                                        icon = Icons.Outlined.Language,
+                                        iconTint = MaterialTheme.colorScheme.primary,
+                                        title = "Social Media Handles",
+                                        subtitle = officialSocialHandles.joinToString(" • ") { it.platform }
+                                    ) { activePage = "help" }
+                                }
+                            }
+                        }
                     }
                 }
                 Spacer(Modifier.height(24.dp))
@@ -476,6 +633,94 @@ fun SettingsScreen(
 }
 
 @Composable
+private fun SettingsSectionLabel(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 8.dp, top = 8.dp, bottom = 2.dp)
+    )
+}
+
+@Composable
+private fun SettingsGroupCard(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(24.dp))
+    ) {
+        Column(modifier = Modifier.fillMaxWidth(), content = content)
+    }
+}
+
+@Composable
+private fun SettingsGroupRow(
+    icon: ImageVector,
+    iconTint: Color,
+    title: String,
+    subtitle: String? = null,
+    trailingText: String? = null,
+    badgeText: String? = null,
+    badgeBg: Color? = null,
+    badgeTextColor: Color? = null,
+    isDestructive: Boolean = false,
+    onClick: () -> Unit
+) {
+    val labelColor = if (isDestructive) StatusError else MaterialTheme.colorScheme.onSurface
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 58.dp)
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(iconTint.copy(alpha = 0.12f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(18.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = labelColor)
+            if (!subtitle.isNullOrBlank()) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        if (!badgeText.isNullOrBlank() && badgeBg != null && badgeTextColor != null) {
+            Surface(shape = CircleShape, color = badgeBg) {
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = badgeTextColor,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+        }
+        if (!trailingText.isNullOrBlank()) {
+            Text(
+                text = trailingText,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.width(4.dp))
+        }
+        Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+    }
+}
+
+@Composable
 fun SettingsRowCard(
     icon: ImageVector,
     title: String,
@@ -486,12 +731,12 @@ fun SettingsRowCard(
 ) {
     val tint = if (isDestructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
     Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
-            .clip(RoundedCornerShape(14.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(18.dp))
             .clickable { onClick() }
     ) {
         Row(
