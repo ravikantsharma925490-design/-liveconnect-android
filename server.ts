@@ -3,6 +3,11 @@ import cors from 'cors';
 import fs from 'node:fs';
 import path from 'node:path';
 import { db, getSocialMediaHandles } from './server/db';
+import { authRouter } from './server/routes/authRoutes';
+import { socialChatRouter } from './server/routes/socialChatRoutes';
+import { featuresRouter } from './server/routes/featuresRoutes';
+import { adminRouter } from './server/routes/adminRoutes';
+import { parityRouter } from './server/routes/parityRoutes';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -15,7 +20,7 @@ app.use(
     credentials: true
   })
 );
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '15mb' }));
 
 // Digital Asset Links for Android App Links & Passkeys
 app.get('/.well-known/assetlinks.json', (_req, res) => {
@@ -118,6 +123,13 @@ app.post('/api/messages/translate', async (req, res) => {
   res.status(502).json({ error: 'All configured translation keys failed or rate-limited' });
 });
 
+// Mount complete LiveConnect REST API
+app.use('/api/auth', authRouter);
+app.use('/api', socialChatRouter);
+app.use('/api', featuresRouter);
+app.use('/api/admin', adminRouter);
+app.use('/api', parityRouter);
+
 async function startServer() {
   const distDir = path.join(process.cwd(), 'dist');
   const distIndex = path.join(distDir, 'index.html');
@@ -137,14 +149,26 @@ async function startServer() {
         res.status(404).end();
         return;
       }
+      if (req.path === '/' || req.path === '/index.html' || req.path === '/sw.js') {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      }
       next();
     });
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html') || filePath.endsWith('sw.js')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+          }
+        }
+      })
+    );
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/')) {
         next();
         return;
       }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
       res.sendFile(distIndex);
     });
   }

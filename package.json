@@ -8,8 +8,8 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --outfile=dist/server.cjs --packages=external",
-    "start": "node dist/server.cjs",
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && vite build && esbuild server.ts --bundle --platform=node --format=cjs --outfile=dist/server.cjs --packages=external",
+    "start": "NODE_ENV=production node dist/server.cjs",
     "typecheck": "tsc --noEmit",
     "cap:sync": "npx cap sync android",
     "cap:open": "npx cap open android",
@@ -17,11 +17,14 @@
   },
   "dependencies": {
     "@capacitor/core": "^7.2.0",
+    "@tailwindcss/vite": "^4.3.5",
     "cors": "^2.8.5",
     "express": "^4.21.2",
+    "firebase": "^13.5.1",
     "lucide-react": "^0.487.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "tailwindcss": "^4.3.5"
   },
   "devDependencies": {
     "@capacitor/android": "^7.2.0",
