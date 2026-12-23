@@ -1,0 +1,216 @@
+{
+  "projectId": "liveconnect-android",
+  "databaseId": "ai-studio-android-liveconn-06e338dd-99ea-4e52-aa8c-de5949e6dfec",
+  "rulesFile": "firestore.rules",
+  "entities": {
+    "public_profiles": {
+      "path": "public_profiles/{userId}",
+      "description": "Public non-PII user directory cards",
+      "fields": [
+        "id", "username", "displayName", "avatarUrl", "bio", "gender", "country",
+        "isOnline", "isPublic", "isVerified", "isPrivate", "bubbleStyle",
+        "lastSeen", "createdAt", "updatedAt"
+      ]
+    },
+    "usernames": {
+      "path": "usernames/{usernameLower}",
+      "description": "Unique lowercase username claim lock",
+      "fields": ["uid", "username", "createdAt"]
+    },
+    "phone_claims": {
+      "path": "phone_claims/{phoneHash}",
+      "description": "Unique SHA-256 hashed phone number claim lock",
+      "fields": ["uid", "phoneHash", "createdAt"]
+    },
+    "users_private": {
+      "path": "users/{userId}/private/{docId}",
+      "description": "Owner/staff-isolated PII, account status, strikes, ban metadata, and adminRole",
+      "fields": [
+        "id", "email", "phoneNumber", "phoneHash", "age", "role", "adminRole",
+        "isVerified", "status", "strikeCount", "banReason", "ruleBroken",
+        "banUntil", "restrictedUntil", "scheduledDeletionAt",
+        "restoredNoticePending", "bannedUntil", "forceLogoutAfter", "lastActiveAt",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "users_security": {
+      "path": "users/{userId}/security/{docId}",
+      "description": "Strictly owner-only encrypted 2-step & credential metadata (two_step, credentials)",
+      "fields": [
+        "userId", "enabled", "method", "totpSecretEnc", "backupCodeHashes", "backupCodesEnc",
+        "passwordHashEnc", "passwordUpdatedAt", "passkeysEnc", "passkeysCount", "updatedAt"
+      ]
+    },
+    "follows": {
+      "path": "follows/{followId}",
+      "description": "Follow relationships (followerId_followingId) with isPublic visibility for public profiles",
+      "fields": ["id", "followerId", "followingId", "isPublic", "createdAt"]
+    },
+    "follow_requests": {
+      "path": "follow_requests/{requestId}",
+      "description": "Pending private-account follow requests (requesterId_targetId)",
+      "fields": [
+        "id", "requesterId", "targetId", "status",
+        "requesterDisplayName", "requesterUsername", "requesterAvatarUrl",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "blocks": {
+      "path": "blocks/{blockId}",
+      "description": "User block relationships (blockerId_blockedId)",
+      "fields": ["id", "blockerId", "blockedId", "reason", "createdAt"]
+    },
+    "conversations": {
+      "path": "conversations/{conversationId}",
+      "description": "Direct and group chat metadata and membership subcollections",
+      "fields": [
+        "id", "type", "name", "description", "avatarUrl", "ownerId",
+        "memberRoles", "removedMembers", "pinnedMessageId", "disappearingSeconds",
+        "themeId", "createdAt", "updatedAt"
+      ],
+      "subcollections": {
+        "members": "conversations/{conversationId}/members/{memberId}",
+        "typing": "conversations/{conversationId}/typing/{userId}"
+      }
+    },
+    "users_inbox": {
+      "path": "users/{userId}/inbox/{conversationId}",
+      "description": "Owner-scoped conversation inbox summaries and per-user message subcollections",
+      "subcollections": {
+        "messages": "users/{userId}/inbox/{conversationId}/messages/{messageId}"
+      }
+    },
+    "calls": {
+      "path": "calls/{callId}",
+      "description": "1-to-1 WebRTC audio/video signaling session with ICE candidate exchange",
+      "fields": [
+        "id", "callerId", "calleeId", "callerDeviceId", "calleeDeviceId",
+        "callerDisplayName", "callerUsername", "callerAvatarUrl",
+        "calleeDisplayName", "calleeUsername", "calleeAvatarUrl",
+        "callType", "status", "roomName", "offerSdp", "answerSdp",
+        "endedBy", "answeredAt", "endedAt", "createdAt", "updatedAt"
+      ],
+      "subcollections": {
+        "ice_candidates": "calls/{callId}/ice_candidates/{candidateId}"
+      }
+    },
+    "users_deleted_calls": {
+      "path": "users/{userId}/deleted_calls/{callId}",
+      "description": "Per-user call history delete-for-me markers",
+      "fields": ["callId", "deletedAt"]
+    },
+    "users_notifications": {
+      "path": "users/{userId}/notifications/{notificationId}",
+      "description": "Real-time user notifications across social, calls, families, moderation, and support",
+      "fields": [
+        "id", "userId", "actorId", "actorDisplayName", "actorUsername", "actorAvatarUrl",
+        "type", "title", "message", "referenceId", "isRead", "createdAt"
+      ]
+    },
+    "families": {
+      "path": "families/{familyId}",
+      "description": "Scalable family/group chats up to 5,000 members",
+      "subcollections": {
+        "members": "families/{familyId}/members/{memberId}",
+        "messages": "families/{familyId}/messages/{messageId}",
+        "requests": "families/{familyId}/requests/{userId}",
+        "typing": "families/{familyId}/typing/{userId}",
+        "reads": "families/{familyId}/reads/{readId}"
+      }
+    },
+    "family_invite_links": {
+      "path": "family_invite_links/{inviteCode}",
+      "description": "Non-enumerable lookup table from inviteCode to familyId",
+      "fields": ["code", "familyId", "familyName"]
+    },
+    "users_family_state": {
+      "path": "users/{userId}/family_memberships/{familyId}",
+      "subcollections": {
+        "family_memberships": "users/{userId}/family_memberships/{familyId}",
+        "family_invites": "users/{userId}/family_invites/{inviteId}",
+        "family_daily_invites": "users/{userId}/family_daily_invites/{dayKey}"
+      }
+    },
+    "admins": {
+      "path": "admins/{userId}",
+      "description": "Role-based admin staff directory (super_admin, moderator, support)",
+      "fields": ["userId", "email", "displayName", "role", "permissions", "assignedBy", "assignedAt", "updatedAt"]
+    },
+    "app_config": {
+      "path": "app_config/{docId}",
+      "description": "Global platform configuration (settings: maintenance mode, minVersionCode, moderator official-chat toggle)",
+      "fields": [
+        "maintenanceMode", "maintenanceMessage", "officialChatModeratorsEnabled",
+        "minVersionCode", "updatedBy", "updatedAt"
+      ]
+    },
+    "banned_words": {
+      "path": "banned_words/{wordId}",
+      "description": "Moderation keyword filter rules managed by Super Admin",
+      "fields": ["id", "word", "matchMode", "action", "createdBy", "createdAt", "updatedAt"]
+    },
+    "announcements": {
+      "path": "announcements/{announcementId}",
+      "description": "Global broadcast banner announcements managed by Super Admin",
+      "fields": ["id", "title", "message", "severity", "isActive", "createdBy", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "official_messages": {
+      "path": "official_messages/{messageId}",
+      "description": "Read-only Official Chat broadcast messages managed by Super Admin (and Moderator when enabled)",
+      "fields": [
+        "id", "text", "imageUrl", "senderId", "senderEmail", "senderRole",
+        "deliveredCount", "isDeleted", "createdAt", "updatedAt"
+      ]
+    },
+    "users_official_chat_state": {
+      "path": "users/{userId}/official_chat_state/{stateId}",
+      "description": "Per-user Official Chat read/clear cursor state",
+      "fields": ["userId", "clearedAt", "lastReadAt", "updatedAt"],
+      "subcollections": {
+        "official_deleted_messages": "users/{userId}/official_deleted_messages/{messageId}"
+      }
+    },
+    "support_tickets": {
+      "path": "support_tickets/{ticketId}",
+      "description": "Support tickets accessible to owner and Support / Super Admin staff",
+      "fields": ["id", "userId", "category", "subject", "message", "status", "createdAt", "updatedAt"],
+      "subcollections": {
+        "replies": "support_tickets/{ticketId}/replies/{replyId}"
+      }
+    },
+    "problem_reports": {
+      "path": "problem_reports/{reportId}",
+      "description": "Bug / problem reports accessible to reporter and Support / Super Admin staff"
+    },
+    "user_reports": {
+      "path": "user_reports/{reportId}",
+      "description": "Abuse and safety reports across users, messages, calls, and families"
+    },
+    "bans": {
+      "path": "bans/{banId}",
+      "description": "Moderation enforcement history"
+    },
+    "appeals": {
+      "path": "appeals/{appealId}",
+      "description": "Restriction/suspension/ban appeals reviewed by Moderator / Super Admin"
+    },
+    "user_warnings": {
+      "path": "user_warnings/{warningId}",
+      "description": "Formal user policy warnings with owner acknowledgment",
+      "fields": ["id", "userId", "adminId", "reason", "ruleBroken", "acknowledged", "createdAt"]
+    },
+    "verification_requests": {
+      "path": "verification_requests/{requestId}",
+      "description": "Verified badge requests reviewed by Moderator / Super Admin",
+      "fields": [
+        "id", "userId", "fullName", "reason", "link", "status",
+        "rejectionReason", "reviewedBy", "reviewedAt", "createdAt", "updatedAt"
+      ]
+    },
+    "audit_logs": {
+      "path": "audit_logs/{logId}",
+      "description": "Immutable admin & moderation audit trail",
+      "fields": ["id", "adminId", "targetUserId", "action", "reason", "createdAt"]
+    }
+  }
+}

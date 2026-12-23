@@ -72,6 +72,9 @@ import com.example.data.model.SignupFormPayload
 import com.example.i18n.LanguageCatalog
 import com.example.i18n.t
 import com.example.ui.components.BrandLogo
+import com.example.ui.components.LegalDocType
+import com.example.ui.components.LegalModal
+import com.example.ui.legal.TermsAgreementModal
 import kotlinx.coroutines.delay
 
 @Composable
@@ -97,6 +100,8 @@ fun AuthScreen(
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var showForgotDialog by remember { mutableStateOf(false) }
+    var showGoogleAgreement by remember { mutableStateOf(false) }
+    var openLegalModal by remember { mutableStateOf<LegalDocType?>(null) }
     val langEntry = LanguageCatalog.byCode(languageCode)
 
     Box(
@@ -334,7 +339,7 @@ fun AuthScreen(
                     }
 
                     OutlinedButton(
-                        onClick = { onContinueGoogle(context) },
+                        onClick = { showGoogleAgreement = true },
                         enabled = !isBusy,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth().height(50.dp).testTag("auth_google_button")
@@ -356,8 +361,43 @@ fun AuthScreen(
                     }
                 }
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(12.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = { openLegalModal = LegalDocType.Terms },
+                    modifier = Modifier.height(48.dp).testTag("auth_terms_link")
+                ) {
+                    Text("Terms of Use", style = MaterialTheme.typography.labelMedium)
+                }
+                TextButton(
+                    onClick = { openLegalModal = LegalDocType.PrivacyPolicy },
+                    modifier = Modifier.height(48.dp).testTag("auth_privacy_link")
+                ) {
+                    Text("Privacy Policy", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            Spacer(Modifier.height(16.dp))
         }
+    }
+
+    if (showGoogleAgreement) {
+        TermsAgreementModal(
+            onAgreeAndContinue = {
+                showGoogleAgreement = false
+                onContinueGoogle(context)
+            },
+            onDismiss = { showGoogleAgreement = false }
+        )
+    }
+
+    openLegalModal?.let { doc ->
+        LegalModal(
+            docType = doc,
+            onDismiss = { openLegalModal = null }
+        )
     }
 
     if (showForgotDialog) {

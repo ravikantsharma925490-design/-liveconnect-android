@@ -53,6 +53,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -67,9 +68,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.data.model.AccountModerationStatus
+import com.example.data.model.AccountStatusBundle
 import com.example.data.model.AdminRole
 import com.example.data.model.BlockedUserItem
 import com.example.data.model.NotificationSettings
@@ -82,6 +86,8 @@ import com.example.i18n.t
 import com.example.ui.components.LegalDocType
 import com.example.ui.components.LegalModal
 import com.example.ui.components.StepUpConfirmModal
+import com.example.ui.legal.PrivacyPolicyScreen
+import com.example.ui.legal.TermsConditionsScreen
 import com.example.ui.moderation.AccountStatusAndStrikesPane
 import com.example.ui.moderation.HelpCenterPane
 import com.example.ui.notifications.NotificationSettingsPane
@@ -133,8 +139,15 @@ fun SettingsScreen(
     notificationSettings: NotificationSettings = NotificationSettings(),
     onUpdateNotificationSettings: (NotificationSettings) -> Unit = {},
     myModeration: AccountModerationStatus = AccountModerationStatus(),
+    accountStatusBundle: AccountStatusBundle = AccountStatusBundle(moderation = myModeration),
+    warningThreshold: Int = 3,
+    isExportingData: Boolean = false,
     myTickets: List<SupportTicketItem> = emptyList(),
     onSubmitAppeal: (String, () -> Unit) -> Unit = { _, _ -> },
+    onOpenAppealFlow: () -> Unit = {},
+    onOpenTemplates: () -> Unit = {},
+    onExportData: () -> Unit = {},
+    onDeactivateAccount: () -> Unit = {},
     onCreateSupportTicket: (String, String, String, () -> Unit) -> Unit = { _, _, _, _ -> },
     onReplySupportTicket: (String, String, () -> Unit) -> Unit = { _, _, _ -> },
     onCloseSupportTicket: (String) -> Unit = {},
@@ -150,10 +163,39 @@ fun SettingsScreen(
     var showLogoutConfirm by remember { mutableStateOf(false) }
     var showDeleteStepUp by remember { mutableStateOf(false) }
     var legalDoc by remember { mutableStateOf<LegalDocType?>(null) }
+    var fullLegalDoc by remember { mutableStateOf<LegalDocType?>(null) }
     val unreadSecurityAlerts = state.securityAlerts.count { !it.isRead }
 
     BackHandler {
-        if (activePage != null) activePage = null else onBack()
+        when {
+            fullLegalDoc != null -> fullLegalDoc = null
+            activePage != null -> activePage = null
+            else -> onBack()
+        }
+    }
+
+    when (fullLegalDoc) {
+        LegalDocType.Terms -> {
+            TermsConditionsScreen(
+                onBack = { fullLegalDoc = null },
+                onContactSupport = {
+                    fullLegalDoc = null
+                    onOpenSupportTickets("support")
+                }
+            )
+            return
+        }
+        LegalDocType.PrivacyPolicy -> {
+            PrivacyPolicyScreen(
+                onBack = { fullLegalDoc = null },
+                onContactSupport = {
+                    fullLegalDoc = null
+                    onOpenSupportTickets("support")
+                }
+            )
+            return
+        }
+        null -> Unit
     }
 
     Column(
@@ -269,36 +311,85 @@ fun SettingsScreen(
                     "permissions" -> DevicePermissionsPane(onShowToast = onShowToast)
                     "status" -> AccountStatusAndStrikesPane(
                         moderation = myModeration,
-                        onSubmitAppeal = onSubmitAppeal
+                        bundle = accountStatusBundle,
+                        warningThreshold = warningThreshold,
+                        isExportingData = isExportingData,
+                        onSubmitAppeal = onSubmitAppeal,
+                        onOpenAppealFlow = onOpenAppealFlow,
+                        onOpenTemplates = onOpenTemplates,
+                        onExportData = onExportData,
+                        onDeactivateAccount = onDeactivateAccount
                     )
                     "help" -> HelpCenterPane(
                         tickets = myTickets,
                         officialSocialHandles = officialSocialHandles,
-                        onOpenPrivacy = { legalDoc = LegalDocType.PrivacyPolicy },
-                        onOpenTerms = { legalDoc = LegalDocType.Terms },
+                        onOpenPrivacy = { fullLegalDoc = LegalDocType.PrivacyPolicy },
+                        onOpenTerms = { fullLegalDoc = LegalDocType.Terms },
                         onOpenSupportTickets = onOpenSupportTickets,
                         onSubmitProblemReport = onSubmitReport,
                         onShowToast = onShowToast
                     )
                     "delete" -> {
+                        var deleteConfirmText by remember(activePage) { mutableStateOf("") }
+                        val canProceedDelete = deleteConfirmText.trim() == "DELETE"
                         Surface(
                             shape = RoundedCornerShape(16.dp),
                             color = MaterialTheme.colorScheme.error.copy(alpha = 0.08f),
                             modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
                         ) {
                             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Delete LiveConnect Account", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
+                                Text("Delete LiveConnect Account", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
                                 Text(
-                                    "Deleting deactivates your account immediately and schedules permanent removal after a 30-day recovery window (scheduled_deletion_at). All sessions will be revoked.",
-                                    style = MaterialTheme.typography.bodyMedium
+                                    "How account deletion works:",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    "1. Type DELETE below to unlock verification.\n" +
+                                        "2. Confirm your identity using password, Google, or email.\n" +
+                                        "3. Your account is deactivated immediately, active sessions are revoked, and permanent data removal is scheduled after 30 days.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                OutlinedTextField(
+                                    value = deleteConfirmText,
+                                    onValueChange = { deleteConfirmText = it },
+                                    label = { Text("Type DELETE to confirm") },
+                                    placeholder = { Text("DELETE") },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth().testTag("delete_account_confirm_input")
                                 )
                                 Button(
                                     onClick = { showDeleteStepUp = true },
+                                    enabled = canProceedDelete,
                                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                                     shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("confirm_delete_account_button")
                                 ) {
                                     Text("Confirm & schedule deletion")
+                                }
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Manual / Web Deletion Request", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "If you cannot complete automatic deletion or are requesting on behalf of an inaccessible session, submit an account deletion ticket. Requests are manually processed within 24–48 hours.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                OutlinedButton(
+                                    onClick = { onOpenSupportTickets("account_deletion") },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("open_delete_support_button")
+                                ) {
+                                    Text("Submit deletion support request")
                                 }
                             }
                         }
@@ -373,7 +464,15 @@ fun SettingsScreen(
         )
     }
 
-    legalDoc?.let { LegalModal(docType = it, onDismiss = { legalDoc = null }) }
+    legalDoc?.let {
+        LegalModal(
+            docType = it,
+            onDismiss = { legalDoc = null },
+            onOpenFullTerms = { legalDoc = null; fullLegalDoc = LegalDocType.Terms },
+            onOpenFullPrivacy = { legalDoc = null; fullLegalDoc = LegalDocType.PrivacyPolicy },
+            onContactSupport = { legalDoc = null; onOpenSupportTickets("support") }
+        )
+    }
 }
 
 @Composable

@@ -3,6 +3,7 @@ package com.example.ads
 import android.app.Activity
 import android.content.Context
 import android.util.Log
+import com.example.BuildConfig
 import com.google.android.gms.ads.AdError
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.FullScreenContentCallback
@@ -29,8 +30,12 @@ object AdMobConfig {
     var adsEveryNCalls: Int = 1
     var adsMinCallDurationSeconds: Int = 0
 
-    var testMode: Boolean = false
-    var adUnitOverride: String? = null
+    var testMode: Boolean =
+        BuildConfig.VITE_ADMOB_TEST_MODE.trim().equals("true", ignoreCase = true) || BuildConfig.DEBUG
+
+    var adUnitOverride: String? = runCatching {
+        BuildConfig::class.java.getField("VITE_ADMOB_INTERSTITIAL_AD_UNIT_ID").get(null) as? String
+    }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
 
     fun activeInterstitialUnitId(): String = when {
         testMode -> TEST_INTERSTITIAL_AD_UNIT_ID

@@ -65,6 +65,7 @@ import com.example.data.model.SignupFormPayload
 import com.example.i18n.CountryCatalog
 import com.example.ui.components.LegalDocType
 import com.example.ui.components.LegalModal
+import com.example.ui.legal.TermsAgreementModal
 import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusSuccess
 import kotlinx.coroutines.delay
@@ -417,52 +418,25 @@ fun SignupInlineForm(
     }
 
     if (showAgreementModal) {
-        AlertDialog(
-            onDismissRequest = { showAgreementModal = false },
-            title = { Text("Terms & Privacy Agreement") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Before creating your LiveConnect account, please confirm you agree to our Terms of Service and Privacy Policy. Your phone number is hashed for uniqueness and never displayed publicly.",
-                        style = MaterialTheme.typography.bodySmall
+        TermsAgreementModal(
+            onAgreeAndContinue = {
+                showAgreementModal = false
+                onSubmit(
+                    SignupFormPayload(
+                        email = email.trim().lowercase(),
+                        password = password,
+                        displayName = displayName.trim(),
+                        username = username.trim().lowercase(),
+                        country = country,
+                        phoneE164 = fullPhone,
+                        age = ageValue ?: 18,
+                        gender = gender,
+                        bio = bio.trim().ifBlank { "Hey there! I am using LiveConnect." },
+                        avatarUrl = avatarUri
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        TextButton(onClick = { legalDoc = LegalDocType.Terms }) {
-                            Text("Read Terms", fontWeight = FontWeight.SemiBold)
-                        }
-                        TextButton(onClick = { legalDoc = LegalDocType.PrivacyPolicy }) {
-                            Text("Read Privacy", fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                }
+                )
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showAgreementModal = false
-                        onSubmit(
-                            SignupFormPayload(
-                                email = email.trim().lowercase(),
-                                password = password,
-                                displayName = displayName.trim(),
-                                username = username.trim().lowercase(),
-                                country = country,
-                                phoneE164 = fullPhone,
-                                age = ageValue ?: 18,
-                                gender = gender,
-                                bio = bio.trim().ifBlank { "Hey there! I am using LiveConnect." },
-                                avatarUrl = avatarUri
-                            )
-                        )
-                    },
-                    modifier = Modifier.testTag("signup_agree_confirm_button")
-                ) {
-                    Text("Agree & Continue")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showAgreementModal = false }) { Text("Cancel") }
-            }
+            onDismiss = { showAgreementModal = false }
         )
     }
 

@@ -13,6 +13,10 @@ import com.example.data.model.FollowRequestItem
 import com.example.data.model.SocialUserCard
 import com.example.data.model.VerificationRequestItem
 import com.example.i18n.CountryCatalog
+import com.example.moderation.ReportContext
+import com.example.moderation.ReportSources
+import com.example.moderation.ReportSubmissionResult
+import com.example.moderation.ReportTargetType
 import com.example.social.DeviceContactsHelper
 import com.example.social.DeviceLocationHelper
 import com.example.social.ProfileShareUtils
@@ -43,6 +47,9 @@ data class SocialUiState(
     val shareTarget: SocialUserCard? = null,
     val showMyShareModal: Boolean = false,
     val reportTarget: SocialUserCard? = null,
+    val reportContext: ReportContext = ReportContext(),
+    val lastReportResult: ReportSubmissionResult? = null,
+    val isReportSubmitting: Boolean = false,
     val showVerificationModal: Boolean = false,
     val latestVerification: VerificationRequestItem? = null,
     val isVerificationBusy: Boolean = false,
@@ -218,6 +225,14 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
                 toast("User profile not found or unavailable.", ToastTone.Warning)
             } else {
                 _state.update { it.copy(activeUserProfile = card) }
+                if (!card.isPrivate && card.id != uid) {
+                    repo.hydratePublicFollowsForUser(uid, card.id)
+                    repo.getPublicProfileCard(uid, card.id)?.let { refreshed ->
+                        _state.update { s ->
+                            if (s.activeUserProfile?.id == refreshed.id) s.copy(activeUserProfile = refreshed) else s
+                        }
+                    }
+                }
             }
         }
     }
@@ -349,6 +364,9 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun reloadFollowsModal(profileUserId: String) {
         val uid = activeUserId ?: return
+        if (profileUserId != uid) {
+            repo.hydratePublicFollowsForUser(uid, profileUserId)
+        }
         val followers = repo.getFollowers(uid, profileUserId)
         val following = repo.getFollowing(uid, profileUserId)
         val reqs = if (profileUserId == uid) repo.getIncomingFollowRequests(uid) else emptyList()
@@ -397,18 +415,53 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun openReportModal(target: SocialUserCard) { _state.update { it.copy(reportTarget = target) } }
-    fun closeReportModal() { _state.update { it.copy(reportTarget = null) } }
+    fun openReportModal(
+        target: SocialUserCard,
+        context: ReportContext = ReportContext(
+            targetType = ReportTargetType.USER,
+            source = ReportSources.PROFILE,
+            alreadyBlocked = target.relation == FollowRelationState.BlockedByMe
+        )
+    ) {
+        val normalizedCtx = context.copy(
+            alreadyBlocked = context.alreadyBlocked || target.relation == FollowRelationState.BlockedByMe
+        )
+        _state.update {
+            it.copy(
+                reportTarget = target,
+                reportContext = normalizedCtx,
+                lastReportResult = null,
+                isReportSubmitting = false
+            )
+        }
+    }
+
+    fun closeReportModal() {
+        _state.update {
+            it.copy(
+                reportTarget = null,
+                lastReportResult = null,
+                isReportSubmitting = false
+            )
+        }
+    }
 
     fun submitUserReport(categoryKey: String, details: String, alsoBlock: Boolean) {
         val uid = activeUserId ?: return
         val target = _state.value.reportTarget ?: return
+        val ctx = _state.value.reportContext
         viewModelScope.launch {
-            repo.submitUserReport(uid, target, categoryKey, details, source = "profile", alsoBlock = alsoBlock).fold(
-                onSuccess = {
-                    _state.update { it.copy(reportTarget = null) }
-                    toast(if (alsoBlock) "Report sent & user blocked" else "Report submitted", ToastTone.Success)
-                    if (alsoBlock) {
+            _state.update { it.copy(isReportSubmitting = true) }
+            repo.submitDetailedReport(uid, target, categoryKey, details, ctx, alsoBlock).fold(
+                onSuccess = { result ->
+                    _state.update { it.copy(lastReportResult = result, isReportSubmitting = false) }
+                    toast(
+                        if (result.isDuplicate) result.message
+                        else if (result.wasBlocked) "Report sent (${result.reportId}) & user blocked"
+                        else "Report submitted (${result.reportId})",
+                        if (result.isDuplicate) ToastTone.Info else ToastTone.Success
+                    )
+                    if (result.wasBlocked) {
                         refreshMySocialData()
                         runSearch(_state.value.searchQuery)
                         _state.update { s ->
@@ -418,7 +471,10 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                 },
-                onFailure = { e -> toast(e.message ?: "Could not submit report", ToastTone.Error) }
+                onFailure = { e ->
+                    _state.update { it.copy(isReportSubmitting = false) }
+                    toast(e.message ?: "Could not submit report", ToastTone.Error)
+                }
             )
         }
     }

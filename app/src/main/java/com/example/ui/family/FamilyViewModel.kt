@@ -4,10 +4,12 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.chat.BannedWordsCheck
 import com.example.chat.MediaUploadService
 import com.example.chat.VoiceRecorderHelper
 import com.example.config.FirebaseClient
 import com.example.config.FirestoreCollections
+import com.example.data.local.AdminModerationRepository
 import com.example.data.local.FamilyRepository
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.ListenerRegistration
@@ -23,6 +25,7 @@ import com.example.data.model.MuteDuration
 import com.example.data.model.SocialUserCard
 import com.example.data.model.canChatOrCall
 import com.example.data.model.extractFamilyInviteCode
+import com.example.moderation.ReportSubmissionResult
 import com.example.ui.components.ToastTone
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -64,6 +67,8 @@ data class FamilyUiState(
     val showInfoDrawer: Boolean = false,
     val showReportModal: Boolean = false,
     val reportMessageTarget: FamilyMessage? = null,
+    val reportSubmissionResult: ReportSubmissionResult? = null,
+    val isReportSubmitting: Boolean = false,
     val showShareDmModal: Boolean = false,
     val viewerImageUrl: String? = null,
     val isSubmitting: Boolean = false,
@@ -80,6 +85,8 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
     val familyRepo = FamilyRepository(application, socialRepo, notificationsRepo) { tokenProvider() }
     private val mediaService = MediaUploadService(application) { tokenProvider() }
     private val voiceRecorder = VoiceRecorderHelper(application)
+    private val bannedWordsCheck = BannedWordsCheck(application) { tokenProvider() }
+    private val adminRepo = AdminModerationRepository(application, notificationsRepo) { tokenProvider() }
 
     private val _state = MutableStateFlow(FamilyUiState())
     val state: StateFlow<FamilyUiState> = _state.asStateFlow()
@@ -742,6 +749,24 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
         val fam = _state.value.activeFamily ?: return
         val replyTo = _state.value.replyToMessage
         viewModelScope.launch {
+            if (type == "text") {
+                val validation = bannedWordsCheck.validateTextAgainstBannedWords(content)
+                if (validation.blocked) {
+                    toast(validation.errorMessage ?: "Message contains restricted language.", ToastTone.Error)
+                    return@launch
+                }
+                if (validation.flagged) {
+                    adminRepo.recordFlaggedMessageReport(
+                        senderId = uid,
+                        senderUsername = activeUsername,
+                        senderName = activeDisplayName,
+                        content = content,
+                        flaggedWord = validation.matchedWords.firstOrNull().orEmpty(),
+                        conversationId = fam.id
+                    )
+                    toast("Heads up: message flagged by community filter.", ToastTone.Warning)
+                }
+            }
             familyRepo.sendMessage(
                 familyId = fam.id,
                 senderId = uid,
@@ -755,6 +780,7 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
                 replyTo = replyTo
             ).onSuccess {
                 _state.update { it.copy(replyToMessage = null) }
+                bannedWordsCheck.reportTelemetry("family_msg_sent", fam.id, uid)
                 familyRepo.setTypingStatus(fam.id, uid, activeDisplayName, false)
                 reloadLatestMessages()
             }.onFailure { err ->
@@ -1107,11 +1133,25 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openReportModal(message: FamilyMessage? = null) {
-        _state.update { it.copy(showReportModal = true, reportMessageTarget = message) }
+        _state.update {
+            it.copy(
+                showReportModal = true,
+                reportMessageTarget = message,
+                reportSubmissionResult = null,
+                isReportSubmitting = false
+            )
+        }
     }
 
     fun closeReportModal() {
-        _state.update { it.copy(showReportModal = false, reportMessageTarget = null) }
+        _state.update {
+            it.copy(
+                showReportModal = false,
+                reportMessageTarget = null,
+                reportSubmissionResult = null,
+                isReportSubmitting = false
+            )
+        }
     }
 
     fun submitReport(categoryKey: String, details: String) {
@@ -1119,12 +1159,17 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
         val fam = _state.value.activeFamily ?: return
         val msg = _state.value.reportMessageTarget
         viewModelScope.launch {
+            _state.update { it.copy(isReportSubmitting = true) }
             familyRepo.reportFamilyOrMessage(uid, fam.id, categoryKey, details, msg)
-                .onSuccess {
-                    _state.update { it.copy(showReportModal = false, reportMessageTarget = null) }
-                    toast("Report submitted for review", ToastTone.Success)
+                .onSuccess { result ->
+                    _state.update { it.copy(reportSubmissionResult = result, isReportSubmitting = false) }
+                    toast(
+                        if (result.isDuplicate) result.message else "Report submitted (${result.reportId})",
+                        if (result.isDuplicate) ToastTone.Info else ToastTone.Success
+                    )
                 }
                 .onFailure { err ->
+                    _state.update { it.copy(isReportSubmitting = false) }
                     toast(err.message ?: "Failed to submit report", ToastTone.Error)
                 }
         }

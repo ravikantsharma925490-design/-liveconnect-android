@@ -8,6 +8,7 @@ import com.example.calls.CallChatLogHelper
 import com.example.calls.CallTonesPlayer
 import com.example.calls.WebRtcIceConfig
 import com.example.calls.WebRtcP2pSession
+import com.example.chat.BannedWordsCheck
 import com.example.config.FirebaseClient
 import com.example.config.FirestoreCollections
 import com.example.data.local.CallsRepository
@@ -63,6 +64,7 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
     private val callLogHelper = CallChatLogHelper(application, chatRepo)
     private val tones = CallTonesPlayer(application)
     private val audioRouter = AudioRouteManager(application)
+    private val bannedWordsCheck = BannedWordsCheck(application) { tokenProvider() }
 
     private val _state = MutableStateFlow(CallsUiState())
     val state: StateFlow<CallsUiState> = _state.asStateFlow()
@@ -218,6 +220,7 @@ class CallsViewModel(application: Application) : AndroidViewModel(application) {
                         audioRoute = defaultRoute
                     )
                     _state.update { it.copy(activeCall = session, callEnded = null) }
+                    bannedWordsCheck.reportTelemetry("call_created", callType.wire, uid)
                     audioRouter.applyRoute(defaultRoute)
                     val prefs = notificationsRepo.getSettings(uid)
                     tones.startOutgoingRingback(enabled = prefs.callRingtones)

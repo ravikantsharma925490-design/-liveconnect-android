@@ -1,15 +1,20 @@
 package com.example.ui.admin
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.auth.GoogleSignInHelper
 import com.example.data.local.AdminFirestoreSync
 import com.example.data.local.AdminModerationRepository
 import com.example.data.local.NotificationsRepository
 import com.example.data.model.AccountModerationStatus
+import com.example.data.model.AccountStatusBundle
 import com.example.data.model.AdminAppealItem
+import com.example.data.model.AdminConstants
 import com.example.data.model.AdminDashboardStats
 import com.example.data.model.AdminFamilyItem
+import com.example.data.model.AdminFamilyMemberItem
 import com.example.data.model.AdminReportItem
 import com.example.data.model.AdminRole
 import com.example.data.model.AdminRoleItem
@@ -17,13 +22,17 @@ import com.example.data.model.AdminTab
 import com.example.data.model.AdminUserDetail
 import com.example.data.model.AdminUserSummary
 import com.example.data.model.AdminVerificationItem
+import com.example.data.model.AdminWarningOverviewItem
 import com.example.data.model.AnnouncementItem
+import com.example.data.model.AppRuntimeConfig
 import com.example.data.model.AuditLogItem
 import com.example.data.model.BannedIdentifierItem
 import com.example.data.model.BannedWordItem
+import com.example.data.model.ModerationTemplatePreview
 import com.example.data.model.OfficialMessageItem
 import com.example.data.model.OfficialSocialHandle
 import com.example.data.model.SupportTicketItem
+import com.example.data.model.UnreadWarningBannerItem
 import com.example.data.model.defaultOfficialSocialHandles
 import com.example.ui.components.ToastTone
 import kotlinx.coroutines.Job
@@ -49,19 +58,26 @@ data class AdminUiState(
     val officialChatModeratorsEnabled: Boolean = false,
     // Admin access & lock
     val showAdminPanel: Boolean = false,
+    val isAdminDarkTheme: Boolean = true,
     val availableRole: AdminRole = AdminRole.NONE,
     val hasPinSet: Boolean = false,
     val adminToken: String? = null,
     val activeRole: AdminRole = AdminRole.NONE,
     val activeTab: AdminTab = AdminTab.DASHBOARD,
     val pinError: String? = null,
+    val pinLockRemainingSec: Int = 0,
+    val pinExpiredMessage: String? = null,
+    val showChangePinDialog: Boolean = false,
     // Tab data
     val isLoading: Boolean = false,
     val stats: AdminDashboardStats = AdminDashboardStats(),
     val users: List<AdminUserSummary> = emptyList(),
     val selectedUserDetail: AdminUserDetail? = null,
+    val revealedUserPhone: Pair<String, String>? = null,
     val reports: List<AdminReportItem> = emptyList(),
     val families: List<AdminFamilyItem> = emptyList(),
+    val selectedFamilyForMembers: AdminFamilyItem? = null,
+    val familyMembers: List<AdminFamilyMemberItem> = emptyList(),
     val appeals: List<AdminAppealItem> = emptyList(),
     val tickets: List<SupportTicketItem> = emptyList(),
     val verifications: List<AdminVerificationItem> = emptyList(),
@@ -70,10 +86,24 @@ data class AdminUiState(
     val bannedIdentifiers: List<BannedIdentifierItem> = emptyList(),
     val adminRoles: List<AdminRoleItem> = emptyList(),
     val auditLogs: List<AuditLogItem> = emptyList(),
-    val settingsMap: Map<String, String> = emptyMap()
+    val warningsOverview: List<AdminWarningOverviewItem> = emptyList(),
+    val settingsMap: Map<String, String> = emptyMap(),
+    // Runtime safety config, warnings, restoration & appeal center
+    val runtimeConfig: AppRuntimeConfig = AppRuntimeConfig(),
+    val unreadWarnings: List<UnreadWarningBannerItem> = emptyList(),
+    val showWarningsModal: Boolean = false,
+    val showRestoredModal: Boolean = false,
+    val showAppealFlowModal: Boolean = false,
+    val showTemplatesModal: Boolean = false,
+    val accountStatusBundle: AccountStatusBundle = AccountStatusBundle(),
+    val templates: List<ModerationTemplatePreview> = emptyList(),
+    val appealsHistory: List<AdminAppealItem> = emptyList(),
+    val isAppealSubmitting: Boolean = false,
+    val isExportingData: Boolean = false,
+    val isCheckingMaintenance: Boolean = false
 ) {
     val isAdminAuthenticated: Boolean get() = !adminToken.isNullOrBlank() && activeRole != AdminRole.NONE
-    val visibleTabs: List<AdminTab> get() = AdminTab.tabsFor(activeRole)
+    val visibleTabs: List<AdminTab> get() = AdminTab.tabsFor(activeRole, officialChatModeratorsEnabled)
 }
 
 class AdminViewModel(application: Application) : AndroidViewModel(application) {
@@ -90,7 +120,13 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     private var activeUsername: String = ""
     private var activeDisplayName: String = "User"
     private var onToast: ((String, ToastTone) -> Unit)? = null
+    private var onForceLogout: (() -> Unit)? = null
     private var idleWatchJob: Job? = null
+    private var pinLockJob: Job? = null
+    private var runtimePollJob: Job? = null
+    @Volatile private var lastInteractionAtMs: Long = 0L
+    @Volatile private var lastHeartbeatAtMs: Long = 0L
+    private var forceLogoutDispatched: Boolean = false
 
     fun attachSession(
         userId: String?,
@@ -98,10 +134,12 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         username: String,
         displayName: String,
         tokenGetter: () -> String?,
-        toastCallback: (String, ToastTone) -> Unit
+        toastCallback: (String, ToastTone) -> Unit,
+        onForceLogoutCallback: (() -> Unit)? = null
     ) {
         tokenProvider = tokenGetter
         onToast = toastCallback
+        onForceLogout = onForceLogoutCallback
         activeEmail = email
         activeUsername = username
         activeDisplayName = displayName
@@ -109,21 +147,35 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         activeUserId = userId
         if (userId == null) {
             idleWatchJob?.cancel()
+            pinLockJob?.cancel()
+            runtimePollJob?.cancel()
+            repo.onForceLogout = null
+            forceLogoutDispatched = false
             fsSync.stopAll()
             _state.value = AdminUiState()
             return
         }
+        repo.onForceLogout = {
+            viewModelScope.launch { triggerForceLogout() }
+        }
         if (changed) {
+            forceLogoutDispatched = false
             val (localHandles, modsEnabled) = repo.loadLocalOfficialConfig()
+            val localCfg = repo.loadLocalRuntimeConfig(userId)
             _state.update {
                 it.copy(
                     officialSocialHandles = localHandles,
-                    officialChatModeratorsEnabled = modsEnabled
+                    officialChatModeratorsEnabled = modsEnabled,
+                    runtimeConfig = localCfg,
+                    unreadWarnings = localCfg.unreadWarnings,
+                    showWarningsModal = localCfg.unreadWarnings.isNotEmpty()
                 )
             }
             refreshUserSide()
+            refreshRuntimeSafety()
+            startRuntimePolling(userId)
             viewModelScope.launch {
-                val (hydratedHandles, hydratedMods) = repo.hydrateFromAppConfigAndRest()
+                val (hydratedHandles, hydratedMods) = repo.hydrateFromAppConfigAndRest(userId)
                 _state.update {
                     it.copy(
                         officialSocialHandles = hydratedHandles,
@@ -131,6 +183,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 refreshUserSide()
+                refreshRuntimeSafety()
             }
             fsSync.startUserListeners(
                 userId = userId,
@@ -156,10 +209,14 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 },
                 onConfigUpdated = { handles, modsEnabled ->
-                    _state.update {
-                        it.copy(
+                    _state.update { s ->
+                        val fallbackTab = if (!modsEnabled && s.activeRole == AdminRole.MODERATOR && s.activeTab == AdminTab.OFFICIAL_CHAT) {
+                            AdminTab.USERS
+                        } else s.activeTab
+                        s.copy(
                             officialSocialHandles = handles,
-                            officialChatModeratorsEnabled = modsEnabled
+                            officialChatModeratorsEnabled = modsEnabled,
+                            activeTab = fallbackTab
                         )
                     }
                 },
@@ -168,6 +225,13 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                         val list = repo.listTickets(userIdFilter = userId)
                         _state.update { it.copy(myTickets = list) }
                     }
+                },
+                onRuntimeSafetyUpdated = {
+                    refreshRuntimeSafety()
+                    refreshUserSide()
+                },
+                onForceLogoutTriggered = {
+                    triggerForceLogout()
                 }
             )
             val role = repo.resolveAdminRole(userId)
@@ -176,6 +240,250 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                     availableRole = role,
                     hasPinSet = repo.hasPinConfigured(userId)
                 )
+            }
+        }
+    }
+
+    private fun triggerForceLogout() {
+        if (forceLogoutDispatched) return
+        forceLogoutDispatched = true
+        toast("Your session was ended by an administrator.", ToastTone.Warning)
+        onForceLogout?.invoke()
+    }
+
+    private fun startRuntimePolling(userId: String) {
+        runtimePollJob?.cancel()
+        runtimePollJob = viewModelScope.launch {
+            while (activeUserId == userId) {
+                delay(45_000L)
+                if (activeUserId != userId) break
+                runCatching {
+                    val cfg = repo.fetchRuntimeConfig(userId)
+                    if (cfg.forceLogout) {
+                        triggerForceLogout()
+                        return@launch
+                    }
+                    val bundle = repo.getAccountStatusBundle(userId)
+                    val warnings = repo.listUnreadWarnings(userId)
+                    _state.update {
+                        it.copy(
+                            runtimeConfig = cfg,
+                            officialSocialHandles = cfg.socialMediaHandles,
+                            officialChatModeratorsEnabled = cfg.officialChatModeratorsEnabled,
+                            unreadWarnings = warnings,
+                            showWarningsModal = warnings.isNotEmpty(),
+                            myModeration = bundle.moderation,
+                            accountStatusBundle = bundle,
+                            appealsHistory = bundle.appeals,
+                            showRestoredModal = bundle.restoredNoticePending
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshRuntimeSafety() {
+        val uid = activeUserId ?: return
+        viewModelScope.launch {
+            runCatching {
+                val cfg = repo.loadLocalRuntimeConfig(uid)
+                val warnings = repo.listUnreadWarnings(uid)
+                val bundle = repo.getAccountStatusBundle(uid)
+                _state.update {
+                    it.copy(
+                        runtimeConfig = cfg,
+                        unreadWarnings = warnings,
+                        showWarningsModal = warnings.isNotEmpty(),
+                        myModeration = bundle.moderation,
+                        accountStatusBundle = bundle,
+                        appealsHistory = bundle.appeals,
+                        showRestoredModal = bundle.restoredNoticePending
+                    )
+                }
+            }
+        }
+    }
+
+    fun checkMaintenanceStatus() {
+        val uid = activeUserId
+        viewModelScope.launch {
+            _state.update { it.copy(isCheckingMaintenance = true) }
+            val cfg = repo.fetchRuntimeConfig(uid)
+            _state.update {
+                it.copy(
+                    runtimeConfig = cfg,
+                    isCheckingMaintenance = false
+                )
+            }
+            if (!cfg.maintenanceMode) {
+                toast("LiveConnect is back online!", ToastTone.Success)
+            } else {
+                toast("Still in maintenance mode.", ToastTone.Info)
+            }
+        }
+    }
+
+    fun acknowledgeAllUnreadWarnings() {
+        val uid = activeUserId ?: return
+        val ids = _state.value.unreadWarnings.map { it.id }
+        _state.update { it.copy(showWarningsModal = false, unreadWarnings = emptyList()) }
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            repo.acknowledgeWarnings(uid, ids)
+            refreshUserSide()
+            refreshRuntimeSafety()
+        }
+    }
+
+    fun dismissRestoredNotice() {
+        val uid = activeUserId ?: return
+        _state.update { it.copy(showRestoredModal = false) }
+        viewModelScope.launch {
+            repo.dismissRestoredNotice(uid)
+            refreshRuntimeSafety()
+        }
+    }
+
+    fun openAppealFlow() {
+        val uid = activeUserId ?: return
+        _state.update { it.copy(showAppealFlowModal = true) }
+        viewModelScope.launch {
+            val appeals = repo.listMyAppeals(uid)
+            val bundle = repo.getAccountStatusBundle(uid)
+            _state.update {
+                it.copy(
+                    appealsHistory = appeals,
+                    accountStatusBundle = bundle,
+                    myModeration = bundle.moderation
+                )
+            }
+        }
+    }
+
+    fun closeAppealFlow() {
+        _state.update { it.copy(showAppealFlowModal = false) }
+    }
+
+    fun submitAppealWithEvidence(
+        reason: String,
+        fileBytes: ByteArray? = null,
+        fileName: String? = null,
+        mimeType: String? = null,
+        onDone: () -> Unit = {}
+    ) {
+        val uid = activeUserId ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isAppealSubmitting = true) }
+            repo.submitAppealWithEvidence(uid, reason, fileBytes, fileName, mimeType)
+                .onSuccess {
+                    val bundle = repo.getAccountStatusBundle(uid)
+                    _state.update {
+                        it.copy(
+                            isAppealSubmitting = false,
+                            myModeration = bundle.moderation,
+                            accountStatusBundle = bundle,
+                            appealsHistory = bundle.appeals
+                        )
+                    }
+                    toast("Appeal submitted for 48-hour review", ToastTone.Success)
+                    onDone()
+                }
+                .onFailure { err ->
+                    _state.update { it.copy(isAppealSubmitting = false) }
+                    toast(err.message ?: "Cannot submit appeal", ToastTone.Warning)
+                }
+        }
+    }
+
+    fun openTemplatesModal() {
+        _state.update { it.copy(showTemplatesModal = true) }
+        viewModelScope.launch {
+            val list = repo.getModerationTemplates(activeDisplayName, activeEmail)
+            _state.update { it.copy(templates = list) }
+        }
+    }
+
+    fun closeTemplatesModal() {
+        _state.update { it.copy(showTemplatesModal = false) }
+    }
+
+    fun exportMyData(onReady: (String) -> Unit) {
+        val uid = activeUserId ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isExportingData = true) }
+            repo.exportAccountDataJson(uid)
+                .onSuccess { json ->
+                    _state.update { it.copy(isExportingData = false) }
+                    onReady(json)
+                }
+                .onFailure { err ->
+                    _state.update { it.copy(isExportingData = false) }
+                    toast(err.message ?: "Could not export data", ToastTone.Error)
+                }
+        }
+    }
+
+    fun temporarilyDeactivateAccount(onSignedOut: () -> Unit) {
+        val uid = activeUserId ?: return
+        viewModelScope.launch {
+            repo.temporarilyDeactivateAccount(uid)
+                .onSuccess {
+                    toast("Account deactivated", ToastTone.Info)
+                    onSignedOut()
+                }
+                .onFailure { err ->
+                    toast(err.message ?: "Deactivation failed", ToastTone.Error)
+                }
+        }
+    }
+
+    fun checkBanExpirationForPolling(onRestored: () -> Unit = {}) {
+        val uid = activeUserId ?: return
+        viewModelScope.launch {
+            val wasStatus = _state.value.myModeration.status
+            repo.fetchRuntimeConfig(uid)
+            val bundle = repo.getAccountStatusBundle(uid)
+            _state.update {
+                it.copy(
+                    myModeration = bundle.moderation,
+                    accountStatusBundle = bundle,
+                    appealsHistory = bundle.appeals,
+                    showRestoredModal = bundle.restoredNoticePending
+                )
+            }
+            if ((wasStatus == "suspended" || wasStatus == "disabled") && bundle.moderation.status == "active") {
+                toast("Your account access has been restored.", ToastTone.Success)
+                onRestored()
+            }
+        }
+    }
+
+    fun saveSafetySettings(
+        maintenanceMode: Boolean,
+        maintenanceMessage: String,
+        warningThreshold: Int,
+        warningAutoAction: String,
+        warningSuspendDays: Int
+    ) {
+        val token = _state.value.adminToken ?: return
+        val adminId = activeUserId ?: return
+        viewModelScope.launch {
+            repo.saveSafetySettings(
+                adminToken = token,
+                adminId = adminId,
+                maintenanceMode = maintenanceMode,
+                maintenanceMessage = maintenanceMessage,
+                warningThreshold = warningThreshold,
+                warningAutoAction = warningAutoAction,
+                warningSuspendDays = warningSuspendDays
+            ).onSuccess {
+                val updated = repo.loadLocalRuntimeConfig(activeUserId)
+                _state.update { it.copy(runtimeConfig = updated) }
+                toast("Safety & maintenance settings saved", ToastTone.Success)
+                loadActiveTabData(AdminTab.SETTINGS_PIN)
+            }.onFailure { err ->
+                toast(err.message ?: "Failed to save safety settings", ToastTone.Error)
             }
         }
     }
@@ -354,30 +662,116 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
             toast("Admin access is restricted to authorized roles.", ToastTone.Error)
             return
         }
+        val lockSecs = repo.getPinLockRemainingSeconds(uid)
         _state.update {
             it.copy(
                 showAdminPanel = true,
                 availableRole = role,
                 hasPinSet = repo.hasPinConfigured(uid),
-                pinError = null
+                pinError = null,
+                pinLockRemainingSec = lockSecs
             )
         }
+        if (lockSecs > 0) startPinLockTicker()
     }
 
     fun closeAdminPanel() {
         _state.update { it.copy(showAdminPanel = false) }
     }
 
+    fun toggleAdminTheme() {
+        recordAdminInteraction()
+        _state.update { it.copy(isAdminDarkTheme = !it.isAdminDarkTheme) }
+    }
+
+    fun openChangePinDialog() {
+        recordAdminInteraction()
+        _state.update { it.copy(showChangePinDialog = true) }
+    }
+
+    fun closeChangePinDialog() {
+        _state.update { it.copy(showChangePinDialog = false) }
+    }
+
+    fun recordAdminInteraction() {
+        lastInteractionAtMs = System.currentTimeMillis()
+    }
+
+    private fun startPinLockTicker() {
+        pinLockJob?.cancel()
+        pinLockJob = viewModelScope.launch {
+            while (_state.value.pinLockRemainingSec > 0) {
+                delay(1_000L)
+                _state.update { s ->
+                    val next = (s.pinLockRemainingSec - 1).coerceAtLeast(0)
+                    s.copy(
+                        pinLockRemainingSec = next,
+                        pinError = if (next == 0) null else s.pinError
+                    )
+                }
+            }
+        }
+    }
+
     fun setupOrChangePin(pin: String) {
         val uid = activeUserId ?: return
+        recordAdminInteraction()
         viewModelScope.launch {
             repo.setAdminPin(uid, pin)
                 .onSuccess {
-                    _state.update { it.copy(hasPinSet = true, pinError = null) }
+                    pinLockJob?.cancel()
+                    _state.update {
+                        it.copy(
+                            hasPinSet = true,
+                            pinError = null,
+                            pinLockRemainingSec = 0,
+                            showChangePinDialog = false
+                        )
+                    }
                     toast("Admin PIN saved", ToastTone.Success)
                 }
                 .onFailure { err ->
                     _state.update { it.copy(pinError = err.message) }
+                }
+        }
+    }
+
+    fun resetForgotPinWithGoogle(context: Context, newPin: String) {
+        val uid = activeUserId ?: return
+        if (!Regex("^\\d{${AdminConstants.PIN_LENGTH}}$").matches(newPin)) {
+            _state.update { it.copy(pinError = "New PIN must be exactly ${AdminConstants.PIN_LENGTH} digits.") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isLoading = true, pinError = null) }
+            val reauth = GoogleSignInHelper.reverifyGoogleIdentity(context, activeEmail)
+            if (reauth.isFailure) {
+                _state.update {
+                    it.copy(
+                        isLoading = false,
+                        pinError = reauth.exceptionOrNull()?.message ?: "Google verification required to reset PIN."
+                    )
+                }
+                return@launch
+            }
+            repo.resetPinWithReauth(uid, newPin)
+                .onSuccess {
+                    pinLockJob?.cancel()
+                    _state.update {
+                        it.copy(
+                            isLoading = false,
+                            hasPinSet = true,
+                            pinError = null,
+                            pinExpiredMessage = null,
+                            pinLockRemainingSec = 0
+                        )
+                    }
+                    toast("Admin PIN reset after Google verification", ToastTone.Success)
+                }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(isLoading = false, pinError = err.message ?: "Failed to reset Admin PIN")
+                    }
                 }
         }
     }
@@ -387,13 +781,20 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.verifyPinAndCreateAdminSession(uid, pin)
                 .onSuccess { (token, role) ->
-                    val defaultTab = AdminTab.tabsFor(role).firstOrNull() ?: AdminTab.USERS
+                    pinLockJob?.cancel()
+                    val nowMs = System.currentTimeMillis()
+                    lastInteractionAtMs = nowMs
+                    lastHeartbeatAtMs = nowMs
+                    val modsEnabled = _state.value.officialChatModeratorsEnabled
+                    val defaultTab = AdminTab.tabsFor(role, modsEnabled).firstOrNull() ?: AdminTab.USERS
                     _state.update {
                         it.copy(
                             adminToken = token,
                             activeRole = role,
                             activeTab = defaultTab,
-                            pinError = null
+                            pinError = null,
+                            pinExpiredMessage = null,
+                            pinLockRemainingSec = 0
                         )
                     }
                     startIdleWatcher()
@@ -401,24 +802,35 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                     toast("Admin Panel unlocked (${role.label})", ToastTone.Success)
                 }
                 .onFailure { err ->
-                    _state.update { it.copy(pinError = err.message ?: "PIN verification failed") }
+                    val lockSecs = repo.getPinLockRemainingSeconds(uid)
+                    _state.update {
+                        it.copy(
+                            pinError = err.message ?: "PIN verification failed",
+                            pinLockRemainingSec = lockSecs
+                        )
+                    }
+                    if (lockSecs > 0) startPinLockTicker()
                 }
         }
     }
 
-    fun logoutAdmin() {
-        val uid = activeUserId ?: return
+    fun logoutAdmin(expiredReason: String? = null) {
+        val uid = activeUserId
         val token = _state.value.adminToken
         idleWatchJob?.cancel()
         fsSync.stopStaffTickets()
         viewModelScope.launch {
-            repo.logoutAdminSession(token, uid)
+            if (uid != null) repo.logoutAdminSession(token, uid)
             _state.update {
                 it.copy(
                     adminToken = null,
                     activeRole = AdminRole.NONE,
                     selectedUserDetail = null,
-                    pinError = null
+                    revealedUserPhone = null,
+                    selectedFamilyForMembers = null,
+                    familyMembers = emptyList(),
+                    pinError = expiredReason,
+                    pinExpiredMessage = expiredReason
                 )
             }
         }
@@ -427,23 +839,34 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     private fun startIdleWatcher() {
         idleWatchJob?.cancel()
         idleWatchJob = viewModelScope.launch {
+            val timeoutMs = AdminConstants.ADMIN_IDLE_TIMEOUT_MINUTES * 60_000L
+            val heartbeatMs = 4 * 60_000L
             while (_state.value.isAdminAuthenticated) {
-                delay(15_000)
+                delay(10_000L)
                 val token = _state.value.adminToken ?: break
-                val valid = repo.requireAndRefreshAdminSession(token)
-                if (valid == null) {
-                    fsSync.stopStaffTickets()
-                    _state.update { it.copy(adminToken = null, activeRole = AdminRole.NONE, pinError = "Signed out after 15 minutes of inactivity.") }
+                val nowMs = System.currentTimeMillis()
+                val idleElapsed = nowMs - lastInteractionAtMs
+                if (idleElapsed >= timeoutMs || repo.checkAdminSessionValid(token) == null) {
+                    logoutAdmin("Signed out after 15 minutes of inactivity. Enter your PIN to continue.")
                     toast("Admin session timed out", ToastTone.Warning)
                     break
+                }
+                // Heartbeat ping every 4 minutes only when there was real interaction recently
+                if ((nowMs - lastHeartbeatAtMs) >= heartbeatMs && idleElapsed < heartbeatMs) {
+                    lastHeartbeatAtMs = nowMs
+                    if (repo.touchAdminSession(token) == null) {
+                        logoutAdmin("Your Admin PIN session expired. Please re-enter your PIN.")
+                        break
+                    }
                 }
             }
         }
     }
 
     fun selectTab(tab: AdminTab) {
-        if (!tab.isVisibleFor(_state.value.activeRole)) return
-        _state.update { it.copy(activeTab = tab, selectedUserDetail = null) }
+        recordAdminInteraction()
+        if (!tab.isVisibleFor(_state.value.activeRole, _state.value.officialChatModeratorsEnabled)) return
+        _state.update { it.copy(activeTab = tab, selectedUserDetail = null, revealedUserPhone = null) }
         loadActiveTabData(tab)
     }
 
@@ -479,7 +902,10 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                     repo.listBannedIdentifiers(token).onSuccess { bi -> _state.update { it.copy(bannedIdentifiers = bi) } }
                 }
                 AdminTab.ADMIN_ROLES -> repo.listAdminRoles(token).onSuccess { r -> _state.update { it.copy(adminRoles = r) } }
-                AdminTab.ACTIVITY_LOGS -> repo.listAuditLogs(token).onSuccess { l -> _state.update { it.copy(auditLogs = l) } }
+                AdminTab.ACTIVITY_LOGS -> {
+                    repo.listAuditLogs(token).onSuccess { l -> _state.update { it.copy(auditLogs = l) } }
+                    repo.listAllWarnings(token).onSuccess { w -> _state.update { it.copy(warningsOverview = w) } }
+                }
                 AdminTab.SETTINGS_PIN -> repo.getAppSettingsMap(token).onSuccess { m -> _state.update { it.copy(settingsMap = m) } }
             }
             _state.update { it.copy(isLoading = false) }
@@ -495,13 +921,27 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openUserDetail(userId: String) {
+        recordAdminInteraction()
         val token = _state.value.adminToken ?: return
         viewModelScope.launch {
-            repo.getUserDetail(token, userId).onSuccess { d -> _state.update { it.copy(selectedUserDetail = d) } }
+            repo.getUserDetail(token, userId).onSuccess { d ->
+                _state.update { it.copy(selectedUserDetail = d, revealedUserPhone = null) }
+            }
         }
     }
 
-    fun closeUserDetail() = _state.update { it.copy(selectedUserDetail = null) }
+    fun closeUserDetail() = _state.update { it.copy(selectedUserDetail = null, revealedUserPhone = null) }
+
+    fun revealUserPhone(targetUserId: String) {
+        recordAdminInteraction()
+        val token = _state.value.adminToken ?: return
+        val adminId = activeUserId ?: return
+        viewModelScope.launch {
+            repo.revealUserPhone(token, adminId, targetUserId)
+                .onSuccess { phone -> _state.update { it.copy(revealedUserPhone = targetUserId to phone) } }
+                .onFailure { toast(it.message ?: "Unable to reveal phone", ToastTone.Error) }
+        }
+    }
 
     fun moderateUser(targetUserId: String, action: String, ruleKey: String, reason: String, days: Int? = null) {
         val token = _state.value.adminToken ?: return
@@ -550,6 +990,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.forceLogoutUser(token, adminId, targetUserId)
                 .onSuccess { toast("User logged out of all devices", ToastTone.Success) }
+                .onFailure { toast(it.message ?: "Force logout failed", ToastTone.Error) }
         }
     }
 
@@ -599,6 +1040,49 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openFamilyMembers(family: AdminFamilyItem) {
+        recordAdminInteraction()
+        val token = _state.value.adminToken ?: return
+        _state.update { it.copy(selectedFamilyForMembers = family, familyMembers = emptyList()) }
+        viewModelScope.launch {
+            repo.listAdminFamilyMembers(token, family.id)
+                .onSuccess { members -> _state.update { it.copy(familyMembers = members) } }
+                .onFailure { toast(it.message ?: "Could not load family members", ToastTone.Error) }
+        }
+    }
+
+    fun closeFamilyMembers() {
+        _state.update { it.copy(selectedFamilyForMembers = null, familyMembers = emptyList()) }
+    }
+
+    fun removeFamilyMember(familyId: String, memberUserId: String) {
+        val token = _state.value.adminToken ?: return
+        val adminId = activeUserId ?: return
+        viewModelScope.launch {
+            repo.removeFamilyMemberAdmin(token, adminId, familyId, memberUserId)
+                .onSuccess {
+                    toast("Member removed from family", ToastTone.Success)
+                    repo.listAdminFamilyMembers(token, familyId).onSuccess { m -> _state.update { it.copy(familyMembers = m) } }
+                    loadActiveTabData(AdminTab.FAMILIES)
+                }
+                .onFailure { toast(it.message ?: "Remove failed", ToastTone.Error) }
+        }
+    }
+
+    fun transferFamilyOwner(familyId: String, newOwnerId: String) {
+        val token = _state.value.adminToken ?: return
+        val adminId = activeUserId ?: return
+        viewModelScope.launch {
+            repo.transferFamilyOwnershipAdmin(token, adminId, familyId, newOwnerId)
+                .onSuccess {
+                    toast("Family ownership transferred", ToastTone.Success)
+                    repo.listAdminFamilyMembers(token, familyId).onSuccess { m -> _state.update { it.copy(familyMembers = m) } }
+                    loadActiveTabData(AdminTab.FAMILIES)
+                }
+                .onFailure { toast(it.message ?: "Transfer failed", ToastTone.Error) }
+        }
+    }
+
     fun deleteFamilyAdmin(familyId: String) {
         val token = _state.value.adminToken ?: return
         val adminId = activeUserId ?: return
@@ -606,6 +1090,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
             repo.deleteFamilyAsAdmin(token, adminId, familyId)
                 .onSuccess {
                     toast("Family deleted", ToastTone.Info)
+                    closeFamilyMembers()
                     loadActiveTabData(AdminTab.FAMILIES)
                 }
         }
@@ -769,6 +1254,13 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun filterWarnings(query: String) {
+        val token = _state.value.adminToken ?: return
+        viewModelScope.launch {
+            repo.listAllWarnings(token, query).onSuccess { w -> _state.update { it.copy(warningsOverview = w) } }
+        }
+    }
+
     fun updateAppSetting(key: String, value: String) {
         val token = _state.value.adminToken ?: return
         val adminId = activeUserId ?: return
@@ -787,14 +1279,18 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.updateOfficialConfig(token, adminId, moderatorsEnabled, handles)
                 .onSuccess {
-                    _state.update {
-                        it.copy(
+                    _state.update { s ->
+                        val fallbackTab = if (!moderatorsEnabled && s.activeRole == AdminRole.MODERATOR && s.activeTab == AdminTab.OFFICIAL_CHAT) {
+                            AdminTab.USERS
+                        } else s.activeTab
+                        s.copy(
                             officialChatModeratorsEnabled = moderatorsEnabled,
-                            officialSocialHandles = handles
+                            officialSocialHandles = handles,
+                            activeTab = fallbackTab
                         )
                     }
                     toast("Official settings & social handles saved", ToastTone.Success)
-                    loadActiveTabData(AdminTab.SETTINGS_PIN)
+                    loadActiveTabData(_state.value.activeTab)
                 }
                 .onFailure { toast(it.message ?: "Save failed", ToastTone.Error) }
         }
@@ -803,6 +1299,8 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         idleWatchJob?.cancel()
+        pinLockJob?.cancel()
+        runtimePollJob?.cancel()
         fsSync.stopAll()
     }
 }

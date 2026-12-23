@@ -2,6 +2,7 @@ package com.example.moderation
 
 import com.example.data.model.AdminConstants
 import com.example.data.model.EmailNotificationPreview
+import com.example.data.model.ModerationTemplatePreview
 import com.example.data.model.NotificationType
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -20,7 +21,7 @@ data class StrikeOutcome(
 )
 
 /**
- * Instagram-style strike ladder & branded HTML email generator (mirrors server moderationService.ts).
+ * Instagram-style strike ladder, automatic warning escalation, & branded HTML email generator.
  */
 object ModerationService {
 
@@ -28,20 +29,34 @@ object ModerationService {
         requestedAction: String,
         currentStrikes: Int,
         ruleBroken: String,
-        customDurationDays: Int? = null
+        customDurationDays: Int? = null,
+        warningThreshold: Int = 3,
+        warningAutoAction: String = "suspend",
+        warningSuspendDays: Int = 7
     ): StrikeOutcome {
         val now = Instant.now()
         val isZeroTolerance = ruleBroken in AdminConstants.SERIOUS_VIOLATION_RULES
+        val projectedStrikes = currentStrikes + 1
+        var autoEscalated = false
         val effectiveAction = when {
             requestedAction == "restore" -> "restore"
             isZeroTolerance -> "permanent_ban"
-            requestedAction == "auto_strike" -> when (currentStrikes + 1) {
+            requestedAction == "warn" && warningThreshold > 0 && projectedStrikes >= warningThreshold -> {
+                autoEscalated = true
+                if (warningAutoAction == "ban") "permanent_ban" else "suspend"
+            }
+            requestedAction == "auto_strike" -> when (projectedStrikes) {
                 1 -> "warn"
                 2 -> "restrict"
                 3 -> "suspend"
                 else -> "permanent_ban"
             }
             else -> requestedAction
+        }
+        val effectiveDays = if (autoEscalated && effectiveAction == "suspend") {
+            warningSuspendDays
+        } else {
+            customDurationDays
         }
 
         return when (effectiveAction) {
@@ -70,12 +85,12 @@ object ModerationService {
                 severity = "low"
             )
             "restrict" -> {
-                val days = (customDurationDays ?: 3).coerceIn(1, 30)
+                val days = (effectiveDays ?: 3).coerceIn(1, 30)
                 val until = now.plus(days.toLong(), ChronoUnit.DAYS).toString()
                 StrikeOutcome(
                     actionType = "restrict",
                     statusApplied = "restricted",
-                    strikeNumber = maxOf(2, currentStrikes + 1),
+                    strikeNumber = maxOf(2, projectedStrikes),
                     durationDays = days,
                     banUntil = null,
                     restrictedUntil = until,
@@ -86,18 +101,18 @@ object ModerationService {
                 )
             }
             "suspend" -> {
-                val days = (customDurationDays ?: 7).coerceIn(1, 90)
+                val days = (effectiveDays ?: 7).coerceIn(1, 90)
                 val until = now.plus(days.toLong(), ChronoUnit.DAYS).toString()
                 StrikeOutcome(
                     actionType = "suspend",
                     statusApplied = "suspended",
-                    strikeNumber = maxOf(3, currentStrikes + 1),
+                    strikeNumber = maxOf(3, projectedStrikes),
                     durationDays = days,
                     banUntil = until,
                     restrictedUntil = null,
                     scheduledDeletionAt = null,
                     notificationType = NotificationType.ACCOUNT_SUSPENDED,
-                    badge = "Strike 3 · Temporary Suspension",
+                    badge = if (autoEscalated) "Auto-Escalated · Temporary Suspension" else "Strike 3 · Temporary Suspension",
                     severity = "high"
                 )
             }
@@ -190,6 +205,44 @@ object ModerationService {
             </html>
         """.trimIndent()
         return EmailNotificationPreview(toEmail, subject, badge, html)
+    }
+
+    fun buildAllTemplatePreviews(
+        displayName: String = "Alex",
+        toEmail: String = "user@liveconnect.app"
+    ): List<ModerationTemplatePreview> {
+        val specs = listOf(
+            Triple("warning", "Warning", computeOutcome("warn", 0, "harassment_bullying")),
+            Triple("restricted", "Restricted", computeOutcome("restrict", 1, "spam_unsolicited", 3)),
+            Triple("suspended", "Suspended", computeOutcome("suspend", 2, "harassment_bullying", 7)),
+            Triple("permanent_ban", "Permanent Ban", computeOutcome("permanent_ban", 3, "financial_scam")),
+            Triple("restored", "Restored", computeOutcome("restore", 1, "community_guidelines"))
+        )
+        return specs.map { (key, label, outcome) ->
+            val reason = when (key) {
+                "warning" -> "Repeated unwanted or disrespectful messages reported by community members."
+                "restricted" -> "Spam or unsolicited messaging detected across conversations."
+                "suspended" -> "Multiple guideline violations after prior warning."
+                "permanent_ban" -> "Zero-tolerance scam or severe safety violation."
+                else -> "Your appeal or temporary enforcement period ended and access was restored."
+            }
+            val rule = if (key == "restored") "community_guidelines" else when (key) {
+                "warning", "suspended" -> "harassment_bullying"
+                "restricted" -> "spam_unsolicited"
+                else -> "financial_scam"
+            }
+            val email = buildModerationEmail(toEmail, displayName, outcome, rule, reason)
+            ModerationTemplatePreview(
+                key = key,
+                label = label,
+                badge = outcome.badge,
+                severity = outcome.severity,
+                notificationTitle = outcome.badge,
+                notificationBody = "${ruleLabel(rule)}: $reason",
+                emailSubject = email.subject,
+                emailHtml = email.htmlBody
+            )
+        }
     }
 
     private fun escapeHtml(raw: String): String =

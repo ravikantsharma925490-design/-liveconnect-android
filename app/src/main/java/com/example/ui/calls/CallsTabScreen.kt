@@ -25,6 +25,7 @@ import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
@@ -78,7 +79,8 @@ fun CallsTabScreen(
     onStartCall: (userId: String, type: CallType) -> Unit,
     onDeleteCall: (String) -> Unit,
     onClearAll: () -> Unit,
-    onSelectDetail: (CallRecord?) -> Unit
+    onSelectDetail: (CallRecord?) -> Unit,
+    onReportCall: (CallRecord) -> Unit = {}
 ) {
     var showClearConfirm by remember { mutableStateOf(false) }
 
@@ -260,21 +262,35 @@ fun CallsTabScreen(
             onDismissRequest = { onSelectDetail(null) },
             title = { Text(detail.peerDisplayName) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("${detail.callType.label} · ${detail.status.wire.replaceFirstChar { it.uppercase() }}")
                     Text("Time: ${formatConversationTime(detail.startedAt)}", style = MaterialTheme.typography.bodySmall)
                     if (detail.durationSec > 0) {
                         Text("Duration: ${formatCallDuration(detail.durationSec)}", style = MaterialTheme.typography.bodySmall)
                     }
+                    TextButton(
+                        onClick = {
+                            onSelectDetail(null)
+                            onReportCall(detail)
+                        },
+                        modifier = Modifier.height(48.dp).testTag("call_detail_report_button")
+                    ) {
+                        Icon(Icons.Outlined.Flag, contentDescription = null, tint = StatusError, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Report User", color = StatusError)
+                    }
                 }
             },
             confirmButton = {
-                Button(onClick = { onSelectDetail(null); onStartCall(detail.peerUserId, detail.callType) }) {
+                Button(
+                    onClick = { onSelectDetail(null); onStartCall(detail.peerUserId, detail.callType) },
+                    modifier = Modifier.height(48.dp)
+                ) {
                     Text("Call Back")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { onSelectDetail(null) }) { Text("Close") }
+                TextButton(onClick = { onSelectDetail(null) }, modifier = Modifier.height(48.dp)) { Text("Close") }
             }
         )
     }

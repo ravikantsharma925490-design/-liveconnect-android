@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.outlined.BluetoothAudio
 import androidx.compose.material.icons.outlined.Cameraswitch
+import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.Hearing
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
@@ -62,6 +63,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -577,6 +579,7 @@ fun CallEndedPanel(
     adMobService: AdMobService,
     onCallAgain: () -> Unit,
     onMessage: () -> Unit,
+    onReportPeer: () -> Unit = {},
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -651,6 +654,14 @@ fun CallEndedPanel(
                 modifier = Modifier.fillMaxWidth().height(48.dp)
             ) {
                 Text("Done")
+            }
+            TextButton(
+                onClick = onReportPeer,
+                modifier = Modifier.height(48.dp).testTag("call_ended_report_button")
+            ) {
+                Icon(Icons.Outlined.Flag, contentDescription = null, tint = StatusError, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Report Peer", color = StatusError)
             }
         }
     }

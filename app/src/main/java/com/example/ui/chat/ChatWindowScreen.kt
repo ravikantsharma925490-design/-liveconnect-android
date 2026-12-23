@@ -134,6 +134,8 @@ fun ChatWindowScreen(
     onSetDisappearing: (DisappearingDuration) -> Unit,
     onOpenThemePicker: () -> Unit,
     onOpenBubblePicker: () -> Unit,
+    onToggleAutoTranslate: () -> Unit = {},
+    onOpenChatTranslateLanguage: () -> Unit = {},
     onReportChat: () -> Unit,
     onBlockChat: () -> Unit,
     onClearChat: () -> Unit,
@@ -321,6 +323,19 @@ fun ChatWindowScreen(
                             text = { Text("Chat Theme") },
                             leadingIcon = { Icon(Icons.Outlined.Palette, contentDescription = null) },
                             onClick = { headerMenuOpen = false; onOpenThemePicker() }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                val langLabel = state.chatTranslateLangCode?.uppercase() ?: "AUTO"
+                                Text(if (state.autoTranslateEnabled) "Auto-Translate: On ($langLabel)" else "Auto-Translate: Off")
+                            },
+                            leadingIcon = { Icon(Icons.Outlined.Translate, contentDescription = null) },
+                            onClick = { headerMenuOpen = false; onToggleAutoTranslate() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Translation Language") },
+                            leadingIcon = { Icon(Icons.Outlined.Translate, contentDescription = null) },
+                            onClick = { headerMenuOpen = false; onOpenChatTranslateLanguage() }
                         )
                         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                         Text(

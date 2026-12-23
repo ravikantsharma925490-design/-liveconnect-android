@@ -149,6 +149,7 @@ object FriendsHelpers {
 
     /**
      * Normalize a raw phone string to digits-only E.164 candidate for deterministic HMAC matching.
+     * Strips leading trunk zeros (and 00 international prefix) and avoids double-prepending default dial code.
      * Raw phone numbers are NEVER returned or shown in the UI.
      */
     fun normalizePhoneDigits(raw: String, defaultCountryDial: String = ""): String {
@@ -156,13 +157,21 @@ object FriendsHelpers {
         val hasPlus = trimmed.startsWith("+")
         val digits = trimmed.filter { it.isDigit() }
         if (digits.length < 7) return ""
-        return if (hasPlus) {
-            "+$digits"
-        } else if (digits.length == 10 && defaultCountryDial.isNotBlank()) {
-            val dial = defaultCountryDial.filter { it.isDigit() }
-            "+$dial$digits"
-        } else {
-            "+$digits"
+
+        val e164Digits = when {
+            hasPlus -> digits
+            digits.startsWith("00") && digits.drop(2).length in 7..15 -> digits.drop(2)
+            else -> {
+                val national = digits.dropWhile { it == '0' }
+                if (national.length < 7) return ""
+                val dial = defaultCountryDial.filter { it.isDigit() }
+                if (dial.isNotEmpty() && (national.length <= 10 || !national.startsWith(dial))) {
+                    "$dial$national"
+                } else {
+                    national
+                }
+            }
         }
+        return if (e164Digits.length in 7..15) "+$e164Digits" else ""
     }
 }

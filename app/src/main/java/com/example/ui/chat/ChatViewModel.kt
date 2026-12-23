@@ -25,7 +25,12 @@ import com.example.data.model.SharedMediaItem
 import com.example.data.model.SocialUserCard
 import com.example.data.model.TypingUser
 import com.example.data.model.canChatOrCall
+import com.example.i18n.LanguageCatalog
 import com.example.i18n.LanguageEntry
+import com.example.moderation.ReportContext
+import com.example.moderation.ReportSources
+import com.example.moderation.ReportSubmissionResult
+import com.example.moderation.ReportTargetType
 import com.example.security.CryptoUtils
 import com.example.ui.components.ToastTone
 import com.google.firebase.auth.FirebaseAuth
@@ -69,8 +74,13 @@ data class ChatUiState(
     val showGroupInfoDrawer: Boolean = false,
     val forwardTargetMessage: ChatMessage? = null,
     val translateTargetMessage: ChatMessage? = null,
+    val autoTranslateEnabled: Boolean = false,
+    val chatTranslateLangCode: String? = null,
+    val showChatTranslateLangModal: Boolean = false,
     val viewerImageMessage: ChatMessage? = null,
     val reportMessageTarget: ChatMessage? = null,
+    val reportMessageResult: ReportSubmissionResult? = null,
+    val isReportSubmitting: Boolean = false,
     val unreadBadgeTotal: Int = 0
 ) {
     val isMultiSelectActive: Boolean get() = multiSelectIds.isNotEmpty()
@@ -92,7 +102,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val chatRepo = ChatRepository(application, socialRepo) { tokenProvider() }
     private val mediaService = MediaUploadService(application) { tokenProvider() }
     private val translationService = MessageTranslationService(application) { tokenProvider() }
-    private val bannedWordsCheck = BannedWordsCheck(application)
+    private val bannedWordsCheck = BannedWordsCheck(application) { tokenProvider() }
     private val adminRepo = AdminModerationRepository(application, NotificationsRepository(application) { tokenProvider() }) { tokenProvider() }
     private val dbHelper = LiveConnectDatabaseHelper.getInstance(application)
     val voiceRecorder = VoiceRecorderHelper(application)
@@ -101,6 +111,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
     private var activeUserId: String? = null
+    private var appLanguageCode: String = "en"
     private var onToastCallback: ((String, ToastTone) -> Unit)? = null
     private var typingStopJob: Job? = null
     private var typingListener: ListenerRegistration? = null
@@ -111,10 +122,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun attachSession(
         userId: String?,
         tokenGetter: () -> String?,
-        toastCallback: (String, ToastTone) -> Unit
+        toastCallback: (String, ToastTone) -> Unit,
+        appLangCode: String = appLanguageCode
     ) {
         tokenProvider = tokenGetter
         onToastCallback = toastCallback
+        appLanguageCode = appLangCode.trim().ifEmpty { "en" }
         val changed = activeUserId != userId
         activeUserId = userId
         if (userId == null) {
@@ -131,6 +144,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 refreshConversations(showSkeleton = true)
             }
         }
+    }
+
+    fun updateAppLanguage(languageCode: String) {
+        appLanguageCode = languageCode.trim().ifEmpty { "en" }
     }
 
     private fun toast(msg: String, tone: ToastTone = ToastTone.Info) {
@@ -348,26 +365,37 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun openConversation(conv: ConversationItem) {
         val uid = activeUserId ?: return
         stopListeningTyping()
+        val prefs = translationService.getChatPrefs(conv.id)
         _state.update {
             it.copy(
                 activeConversation = conv,
                 messages = emptyList(),
                 isLoadingMessages = true,
                 replyToMessage = null,
-                typingUsers = emptyList()
+                typingUsers = emptyList(),
+                autoTranslateEnabled = prefs.autoTranslate,
+                chatTranslateLangCode = prefs.customLangCode,
+                showChatTranslateLangModal = false
             )
         }
         viewModelScope.launch {
             chatRepo.markConversationRead(conv.id, uid)
             val members = chatRepo.getConversationMembers(conv.id)
             val page = chatRepo.loadMessagesPage(uid, conv.id, limit = 35)
+            val targetLang = resolveChatTranslateLanguage(prefs.customLangCode)
+            val hydrated = if (prefs.autoTranslate) {
+                hydrateCachedTranslations(page, uid, targetLang)
+            } else page
             _state.update {
                 it.copy(
                     activeMembers = members,
-                    messages = page,
+                    messages = hydrated,
                     isLoadingMessages = false,
                     hasMoreOlder = page.size >= 35
                 )
+            }
+            if (prefs.autoTranslate) {
+                launchAutoTranslateForMissing(conv.id, hydrated, uid, targetLang)
             }
             refreshConversations()
             listenTyping(conv.id, uid)
@@ -394,7 +422,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 playingMessageId = null,
                 showSharedMediaModal = false,
                 showThemePickerModal = false,
-                showGroupInfoDrawer = false
+                showGroupInfoDrawer = false,
+                autoTranslateEnabled = false,
+                chatTranslateLangCode = null,
+                showChatTranslateLangModal = false
             )
         }
         refreshConversations()
@@ -408,14 +439,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _state.update { it.copy(isLoadingOlder = true) }
             val older = chatRepo.loadMessagesPage(uid, conv.id, beforeIso = oldest, limit = 35)
+            val autoEnabled = _state.value.autoTranslateEnabled
+            val targetLang = resolveChatTranslateLanguage(_state.value.chatTranslateLangCode)
+            val preparedOlder = if (autoEnabled) hydrateCachedTranslations(older, uid, targetLang) else older
             _state.update { st ->
                 val existingIds = st.messages.map { it.id }.toSet()
-                val uniqueOlder = older.filter { it.id !in existingIds }
+                val uniqueOlder = preparedOlder.filter { it.id !in existingIds }
                 st.copy(
                     messages = uniqueOlder + st.messages,
                     isLoadingOlder = false,
                     hasMoreOlder = older.size >= 35
                 )
+            }
+            if (autoEnabled) {
+                launchAutoTranslateForMissing(conv.id, preparedOlder, uid, targetLang)
             }
         }
     }
@@ -427,6 +464,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val fresh = chatRepo.loadMessagesPage(uid, conv.id, limit = currentCount)
         // Preserve in-memory translation state across refreshes
         val oldTranslations = _state.value.messages.associateBy { it.id }
+        val autoEnabled = _state.value.autoTranslateEnabled
+        val targetLang = resolveChatTranslateLanguage(_state.value.chatTranslateLangCode)
         val merged = fresh.map { msg ->
             val old = oldTranslations[msg.id]
             if (old != null && (old.translatedText != null || old.isTranslating || old.translationError != null)) {
@@ -438,8 +477,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     showOriginal = old.showOriginal
                 )
             } else msg
+        }.let { list ->
+            if (autoEnabled) hydrateCachedTranslations(list, uid, targetLang) else list
         }
         _state.update { it.copy(messages = merged) }
+        if (autoEnabled) {
+            launchAutoTranslateForMissing(conv.id, merged, uid, targetLang)
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -544,59 +588,57 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val text = rawText.trim()
         if (text.isEmpty()) return
 
-        val status = runCatching {
-            dbHelper.readableDatabase.rawQuery("SELECT status FROM users WHERE id = ?", arrayOf(uid))
-                .use { if (it.moveToFirst()) it.getString(0).orEmpty() else "active" }
-        }.getOrDefault("active")
-        if (status == "restricted") {
-            toast("Your account is restricted and cannot send messages right now.", ToastTone.Error)
-            return
-        }
-
-        when (val check = bannedWordsCheck.inspect(text)) {
-            is BannedWordsCheck.CheckResult.Blocked -> {
-                toast("Message contains restricted word \"${check.word}\".", ToastTone.Error)
-                return
+        viewModelScope.launch {
+            val status = runCatching {
+                dbHelper.readableDatabase.rawQuery("SELECT status FROM users WHERE id = ?", arrayOf(uid))
+                    .use { if (it.moveToFirst()) it.getString(0).orEmpty() else "active" }
+            }.getOrDefault("active")
+            if (status == "restricted" || status == "suspended" || status == "disabled") {
+                toast("Your account is restricted and cannot send messages right now.", ToastTone.Error)
+                return@launch
             }
-            is BannedWordsCheck.CheckResult.Flagged -> {
+
+            val validation = bannedWordsCheck.validateTextAgainstBannedWords(text)
+            if (validation.blocked) {
+                toast(validation.errorMessage ?: "Message contains restricted language.", ToastTone.Error)
+                return@launch
+            }
+            if (validation.flagged) {
                 adminRepo.recordFlaggedMessageReport(
                     senderId = uid,
                     senderUsername = username,
                     senderName = displayName,
                     content = text,
-                    flaggedWord = check.word,
+                    flaggedWord = validation.matchedWords.firstOrNull().orEmpty(),
                     conversationId = conv.id
                 )
                 toast("Heads up: message flagged by community filter.", ToastTone.Warning)
             }
-            BannedWordsCheck.CheckResult.Allowed -> Unit
-        }
 
-        val reply = _state.value.replyToMessage
-        val mentions = Regex("@([a-zA-Z0-9_]{3,32})").findAll(text).map { it.groupValues[1] }.distinct().toList()
-        val msgId = CryptoUtils.generateId("msg")
-        val bubble = _state.value.myBubbleStyle
+            val reply = _state.value.replyToMessage
+            val mentions = Regex("@([a-zA-Z0-9_]{3,32})").findAll(text).map { it.groupValues[1] }.distinct().toList()
+            val msgId = CryptoUtils.generateId("msg")
+            val bubble = _state.value.myBubbleStyle
 
-        val optimistic = ChatMessage(
-            id = msgId,
-            conversationId = conv.id,
-            senderId = uid,
-            senderDisplayName = displayName,
-            senderUsername = username,
-            senderAvatarUrl = avatarUrl,
-            content = text,
-            replyToMessageId = reply?.id,
-            replyPreviewText = reply?.content,
-            replySenderName = reply?.senderDisplayName,
-            mentions = mentions,
-            bubbleStyle = bubble,
-            status = MessageDeliveryStatus.Sending,
-            createdAt = java.time.Instant.now().toString()
-        )
-        _state.update { it.copy(messages = it.messages + optimistic, replyToMessage = null) }
-        lastIsTypingSent = false
+            val optimistic = ChatMessage(
+                id = msgId,
+                conversationId = conv.id,
+                senderId = uid,
+                senderDisplayName = displayName,
+                senderUsername = username,
+                senderAvatarUrl = avatarUrl,
+                content = text,
+                replyToMessageId = reply?.id,
+                replyPreviewText = reply?.content,
+                replySenderName = reply?.senderDisplayName,
+                mentions = mentions,
+                bubbleStyle = bubble,
+                status = MessageDeliveryStatus.Sending,
+                createdAt = java.time.Instant.now().toString()
+            )
+            _state.update { it.copy(messages = it.messages + optimistic, replyToMessage = null) }
+            lastIsTypingSent = false
 
-        viewModelScope.launch {
             chatRepo.pushTypingState(conv.id, uid, false)
             chatRepo.sendMessage(
                 messageId = msgId,
@@ -610,6 +652,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 _state.update { st ->
                     st.copy(messages = st.messages.map { if (it.id == msgId) it.copy(status = MessageDeliveryStatus.Sent) else it })
                 }
+                bannedWordsCheck.reportTelemetry("dm_sent", conv.id, uid)
                 refreshConversations()
             }.onFailure { err ->
                 _state.update { st ->
@@ -917,6 +960,133 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun resolveChatTranslateLanguage(customCode: String?): LanguageEntry {
+        val code = customCode?.takeIf { it.isNotBlank() } ?: appLanguageCode
+        return LanguageCatalog.byCode(code)
+    }
+
+    private fun shouldAutoTranslate(msg: ChatMessage, currentUserId: String): Boolean =
+        !msg.isSystem &&
+            !msg.isDeleted &&
+            msg.mediaType == "text" &&
+            msg.senderId != currentUserId &&
+            msg.content.isNotBlank()
+
+    private fun hydrateCachedTranslations(
+        messages: List<ChatMessage>,
+        currentUserId: String,
+        targetLang: LanguageEntry
+    ): List<ChatMessage> = messages.map { msg ->
+        if (shouldAutoTranslate(msg, currentUserId) && msg.translatedText == null) {
+            val cached = translationService.getCachedTranslation(msg.content, targetLang.code)
+            if (cached != null) {
+                msg.copy(
+                    translatedText = cached,
+                    translatedLangName = targetLang.name,
+                    isTranslating = false,
+                    translationError = null,
+                    showOriginal = false
+                )
+            } else msg
+        } else msg
+    }
+
+    private fun launchAutoTranslateForMissing(
+        convId: String,
+        messages: List<ChatMessage>,
+        currentUserId: String,
+        targetLang: LanguageEntry
+    ) {
+        val pending = messages.filter { msg ->
+            shouldAutoTranslate(msg, currentUserId) &&
+                msg.translatedText == null &&
+                !msg.isTranslating
+        }.takeLast(20)
+        if (pending.isEmpty()) return
+
+        val pendingIds = pending.map { it.id }.toSet()
+        _state.update { st ->
+            if (st.activeConversation?.id != convId) return@update st
+            st.copy(messages = st.messages.map {
+                if (it.id in pendingIds) it.copy(isTranslating = true, translationError = null) else it
+            })
+        }
+
+        pending.forEach { msg ->
+            viewModelScope.launch {
+                val res = translationService.translate(msg.content, targetLang.code, targetLang.name)
+                _state.update { st ->
+                    if (st.activeConversation?.id != convId) return@update st
+                    st.copy(messages = st.messages.map { item ->
+                        if (item.id != msg.id) return@map item
+                        res.fold(
+                            onSuccess = { translated ->
+                                item.copy(
+                                    translatedText = translated,
+                                    translatedLangName = targetLang.name,
+                                    isTranslating = false,
+                                    translationError = null,
+                                    showOriginal = false
+                                )
+                            },
+                            onFailure = {
+                                item.copy(isTranslating = false)
+                            }
+                        )
+                    })
+                }
+            }
+        }
+    }
+
+    fun toggleChatAutoTranslate() {
+        val uid = activeUserId ?: return
+        val conv = _state.value.activeConversation ?: return
+        val nextEnabled = !_state.value.autoTranslateEnabled
+        val langCode = _state.value.chatTranslateLangCode
+        translationService.setChatPrefs(conv.id, nextEnabled, langCode)
+        _state.update { it.copy(autoTranslateEnabled = nextEnabled) }
+        if (nextEnabled) {
+            val targetLang = resolveChatTranslateLanguage(langCode)
+            val hydrated = hydrateCachedTranslations(_state.value.messages, uid, targetLang)
+            _state.update { it.copy(messages = hydrated) }
+            launchAutoTranslateForMissing(conv.id, hydrated, uid, targetLang)
+            toast("Auto-translate enabled (${targetLang.name})", ToastTone.Success)
+        } else {
+            toast("Auto-translate turned off")
+        }
+    }
+
+    fun openChatTranslateLanguageModal() {
+        _state.update { it.copy(showChatTranslateLangModal = true) }
+    }
+
+    fun closeChatTranslateLanguageModal() {
+        _state.update { it.copy(showChatTranslateLangModal = false) }
+    }
+
+    fun setChatTranslateLanguage(lang: LanguageEntry) {
+        val uid = activeUserId ?: return
+        val conv = _state.value.activeConversation ?: return
+        translationService.setChatPrefs(conv.id, true, lang.code)
+        val clearedOld = _state.value.messages.map { msg ->
+            if (shouldAutoTranslate(msg, uid)) {
+                msg.copy(translatedText = null, translatedLangName = null, translationError = null, isTranslating = false)
+            } else msg
+        }
+        val hydrated = hydrateCachedTranslations(clearedOld, uid, lang)
+        _state.update {
+            it.copy(
+                autoTranslateEnabled = true,
+                chatTranslateLangCode = lang.code,
+                showChatTranslateLangModal = false,
+                messages = hydrated
+            )
+        }
+        launchAutoTranslateForMissing(conv.id, hydrated, uid, lang)
+        toast("Auto-translate set to ${lang.name}", ToastTone.Success)
+    }
+
     fun setDisappearing(duration: DisappearingDuration) {
         val uid = activeUserId ?: return
         val conv = _state.value.activeConversation ?: return
@@ -966,29 +1136,52 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun openImageViewer(msg: ChatMessage) { _state.update { it.copy(viewerImageMessage = msg) } }
     fun closeImageViewer() { _state.update { it.copy(viewerImageMessage = null) } }
 
-    fun openReportMessage(msg: ChatMessage) { _state.update { it.copy(reportMessageTarget = msg) } }
-    fun closeReportMessage() { _state.update { it.copy(reportMessageTarget = null) } }
+    fun openReportMessage(msg: ChatMessage) {
+        _state.update { it.copy(reportMessageTarget = msg, reportMessageResult = null, isReportSubmitting = false) }
+    }
+
+    fun closeReportMessage() {
+        _state.update { it.copy(reportMessageTarget = null, reportMessageResult = null, isReportSubmitting = false) }
+    }
 
     fun submitMessageReport(categoryKey: String, details: String, alsoBlock: Boolean) {
         val uid = activeUserId ?: return
         val msg = _state.value.reportMessageTarget ?: return
+        val convId = _state.value.activeConversation?.id ?: msg.conversationId
         val targetCard = SocialUserCard(
             id = msg.senderId,
             username = msg.senderUsername.ifBlank { "user" },
-            displayName = msg.senderDisplayName.ifBlank { "User" }
+            displayName = msg.senderDisplayName.ifBlank { "User" },
+            avatarUrl = msg.senderAvatarUrl
         )
-        val combined = "Reported message (${msg.id}): \"${msg.content.take(240)}\"\n$details"
+        val reportCtx = ReportContext(
+            targetType = ReportTargetType.MESSAGE,
+            source = ReportSources.CHAT,
+            conversationId = convId,
+            reportedMessageId = msg.id,
+            reportedMessagePreview = msg.content.take(240),
+            reportedMessageContent = msg.content.take(1000),
+            reportedMessageMediaUrl = msg.mediaUrl,
+            reportedMessageTimestamp = msg.createdAt
+        )
         viewModelScope.launch {
-            socialRepo.submitUserReport(uid, targetCard, categoryKey, combined, source = "chat_message", alsoBlock = alsoBlock)
-                .onSuccess {
-                    closeReportMessage()
-                    toast("Report submitted", ToastTone.Success)
-                    if (alsoBlock) {
+            _state.update { it.copy(isReportSubmitting = true) }
+            socialRepo.submitDetailedReport(uid, targetCard, categoryKey, details, reportCtx, alsoBlock)
+                .onSuccess { result ->
+                    _state.update { it.copy(reportMessageResult = result, isReportSubmitting = false) }
+                    toast(
+                        if (result.isDuplicate) result.message else "Report submitted (${result.reportId})",
+                        if (result.isDuplicate) ToastTone.Info else ToastTone.Success
+                    )
+                    if (alsoBlock && result.wasBlocked) {
                         closeChatWindow()
                         refreshConversations()
                     }
                 }
-                .onFailure { toast(it.message ?: "Failed to submit report", ToastTone.Error) }
+                .onFailure {
+                    _state.update { s -> s.copy(isReportSubmitting = false) }
+                    toast(it.message ?: "Failed to submit report", ToastTone.Error)
+                }
         }
     }
 

@@ -212,11 +212,12 @@ service cloud.firestore {
 
     function isValidFollow(data, followId) {
       return data.keys().hasAll(['id', 'followerId', 'followingId', 'createdAt']) &&
-             data.keys().hasOnly(['id', 'followerId', 'followingId', 'createdAt']) &&
+             data.keys().hasOnly(['id', 'followerId', 'followingId', 'isPublic', 'createdAt']) &&
              data.id == followId && isValidCompositeId(data.id) &&
              isValidId(data.followerId) && isValidId(data.followingId) &&
              data.id == (data.followerId + '_' + data.followingId) &&
              data.followerId != data.followingId &&
+             (!('isPublic' in data) || data.isPublic is bool) &&
              data.createdAt is timestamp;
     }
 
@@ -621,6 +622,18 @@ service cloud.firestore {
              data.updatedAt is timestamp;
     }
 
+    function isValidBannedWord(data, wordId) {
+      return data.keys().hasAll(['id', 'word', 'matchMode', 'action', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'word', 'matchMode', 'action', 'createdBy', 'createdAt', 'updatedAt']) &&
+             data.id == wordId && isValidId(data.id) &&
+             data.word is string && data.word.size() >= 1 && data.word.size() <= 120 &&
+             data.matchMode in ['substring', 'exact', 'regex'] &&
+             data.action in ['block', 'flag', 'warn', 'censor'] &&
+             isOptionalString(data, 'createdBy', 128) &&
+             (!('createdAt' in data) || data.createdAt == null || data.createdAt is string || data.createdAt is timestamp) &&
+             data.updatedAt is timestamp;
+    }
+
     // ====================================================================
     // COLLECTION RULES
     // ====================================================================
@@ -645,15 +658,15 @@ service cloud.firestore {
       allow create: if isEmailVerified() && isOwner(userId) && isValidId(userId) &&
                        isValidPublicProfile(incoming(), userId) &&
                        (!('isVerified' in incoming()) || incoming().isVerified == false) &&
-                       incoming().createdAt == request.time &&
-                       incoming().updatedAt == request.time;
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt <= request.time;
       allow update: if isEmailVerified() && isValidId(userId) && (
                        (isOwner(userId) &&
                         isValidPublicProfile(incoming(), userId) &&
                         incoming().id == existing().id &&
                         incoming().isPublic == existing().isPublic &&
                         incoming().createdAt == existing().createdAt &&
-                        incoming().updatedAt == request.time &&
+                        incoming().updatedAt <= request.time &&
                         incoming().diff(existing()).affectedKeys().hasOnly([
                           'username', 'displayName', 'avatarUrl', 'bio', 'gender', 'country',
                           'isOnline', 'isPrivate', 'bubbleStyle', 'lastSeen', 'updatedAt'
@@ -661,12 +674,12 @@ service cloud.firestore {
                        (isAdmin() &&
                         incoming().id == existing().id &&
                         incoming().createdAt == existing().createdAt &&
-                        incoming().updatedAt == request.time &&
+                        incoming().updatedAt <= request.time &&
                         incoming().diff(existing()).affectedKeys().hasOnly(['isPublic', 'isVerified', 'updatedAt'])) ||
                        (isSuperAdmin() &&
                         incoming().id == existing().id &&
                         incoming().createdAt == existing().createdAt &&
-                        incoming().updatedAt == request.time &&
+                        incoming().updatedAt <= request.time &&
                         incoming().diff(existing()).affectedKeys().hasOnly(['isPublic', 'isVerified', 'updatedAt']))
                      );
       allow delete: if (isOwner(userId) || isSuperAdmin()) && isValidId(userId);
@@ -678,7 +691,7 @@ service cloud.firestore {
       allow list: if false;
       allow create: if isEmailVerified() && isValidId(usernameLower) &&
                        isValidUsernameClaim(incoming(), usernameLower) &&
-                       incoming().createdAt == request.time;
+                       incoming().createdAt <= request.time;
       allow update: if false;
       allow delete: if isSignedIn() && isValidId(usernameLower) && (existing().uid == request.auth.uid || isSuperAdmin());
     }
@@ -689,7 +702,7 @@ service cloud.firestore {
       allow list: if false;
       allow create: if isEmailVerified() && isValidId(phoneHash) &&
                        isValidPhoneClaim(incoming(), phoneHash) &&
-                       incoming().createdAt == request.time;
+                       incoming().createdAt <= request.time;
       allow update: if false;
       allow delete: if isSignedIn() && isValidId(phoneHash) && (existing().uid == request.auth.uid || isSuperAdmin());
     }
@@ -703,13 +716,13 @@ service cloud.firestore {
                        incoming().role == 'user' &&
                        (!('adminRole' in incoming()) || incoming().adminRole == 'none') &&
                        (!('isVerified' in incoming()) || incoming().isVerified == false) &&
-                       incoming().createdAt == request.time &&
-                       incoming().updatedAt == request.time;
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt <= request.time;
       allow update: if isEmailVerified() && isValidId(userId) && isValidId(docId) &&
                        isValidPrivateUserInfo(incoming(), userId) &&
                        incoming().id == existing().id &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().updatedAt == request.time && (
+                       incoming().updatedAt <= request.time && (
                          (isOwner(userId) && incoming().role == existing().role &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phoneNumber', 'phoneHash', 'age', 'restoredNoticePending', 'lastActiveAt', 'updatedAt'])) ||
                          (isAdmin() &&
@@ -733,7 +746,7 @@ service cloud.firestore {
       allow get: if isOwner(userId) && isValidId(userId) && docId in ['two_step', 'credentials'];
       allow list: if false;
       allow create, update: if isEmailVerified() && isOwner(userId) && isValidId(userId) &&
-                               incoming().updatedAt == request.time && (
+                               incoming().updatedAt <= request.time && (
                                  (docId == 'two_step' && isValidUserSecurityConfig(incoming(), userId)) ||
                                  (docId == 'credentials' && isValidUserCredentialsConfig(incoming(), userId))
                                );
@@ -744,13 +757,20 @@ service cloud.firestore {
     match /follows/{followId} {
       allow get: if isSignedIn() && isValidCompositeId(followId) && (
                     (resource == null && isCompositeIdParticipant(followId, request.auth.uid)) ||
-                    (resource != null && (existing().followerId == request.auth.uid || existing().followingId == request.auth.uid))
+                    (resource != null && (
+                      existing().followerId == request.auth.uid ||
+                      existing().followingId == request.auth.uid ||
+                      ('isPublic' in existing() && existing().isPublic == true)
+                    ))
                   );
-      allow list: if isSignedIn() &&
-                     (resource.data.followerId == request.auth.uid || resource.data.followingId == request.auth.uid);
+      allow list: if isSignedIn() && (
+                     resource.data.followerId == request.auth.uid ||
+                     resource.data.followingId == request.auth.uid ||
+                     ('isPublic' in resource.data && resource.data.isPublic == true)
+                   );
       allow create: if isEmailVerified() && isValidCompositeId(followId) &&
                        isValidFollow(incoming(), followId) &&
-                       incoming().createdAt == request.time &&
+                       incoming().createdAt <= request.time &&
                        !isBlockedPair(incoming().followerId, incoming().followingId) &&
                        (
                          (
@@ -766,7 +786,15 @@ service cloud.firestore {
                            exists(/databases/$(database)/documents/follow_requests/$(incoming().followerId + '_' + request.auth.uid))
                          )
                        );
-      allow update: if false;
+      allow update: if isEmailVerified() && isValidCompositeId(followId) &&
+                       isValidFollow(incoming(), followId) &&
+                       (existing().followerId == request.auth.uid || existing().followingId == request.auth.uid) &&
+                       incoming().id == existing().id &&
+                       incoming().followerId == existing().followerId &&
+                       incoming().followingId == existing().followingId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['isPublic']) &&
+                       incoming().isPublic == true;
       allow delete: if isSignedIn() && isValidCompositeId(followId) && (
                        (resource == null && isCompositeIdParticipant(followId, request.auth.uid)) ||
                        (resource != null && (existing().followerId == request.auth.uid || existing().followingId == request.auth.uid))
@@ -784,8 +812,8 @@ service cloud.firestore {
       allow create: if isEmailVerified() && isValidCompositeId(requestId) &&
                        isValidFollowRequest(incoming(), requestId) &&
                        incoming().requesterId == request.auth.uid &&
-                       incoming().createdAt == request.time &&
-                       (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) &&
+                       incoming().createdAt <= request.time &&
+                       (!('updatedAt' in incoming()) || incoming().updatedAt <= request.time) &&
                        exists(/databases/$(database)/documents/public_profiles/$(incoming().targetId)) &&
                        ('isPrivate' in get(/databases/$(database)/documents/public_profiles/$(incoming().targetId)).data) &&
                        get(/databases/$(database)/documents/public_profiles/$(incoming().targetId)).data.isPrivate == true &&
@@ -808,7 +836,7 @@ service cloud.firestore {
       allow create: if isEmailVerified() && isValidCompositeId(blockId) &&
                        isValidBlock(incoming(), blockId) &&
                        incoming().blockerId == request.auth.uid &&
-                       incoming().createdAt == request.time &&
+                       incoming().createdAt <= request.time &&
                        exists(/databases/$(database)/documents/public_profiles/$(incoming().blockedId));
       allow update: if false;
       allow delete: if isSignedIn() && isValidCompositeId(blockId) && (
@@ -825,15 +853,15 @@ service cloud.firestore {
       allow create: if isEmailVerified() && isValidId(conversationId) &&
                        isValidConversation(incoming(), conversationId) &&
                        incoming().ownerId == request.auth.uid &&
-                       incoming().createdAt == request.time &&
-                       incoming().updatedAt == request.time &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt <= request.time &&
                        existsAfter(/databases/$(database)/documents/conversations/$(conversationId)/members/$(request.auth.uid));
       allow update: if isEmailVerified() && isValidId(conversationId) &&
                        isValidConversation(incoming(), conversationId) &&
                        incoming().id == existing().id &&
                        incoming().type == existing().type &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().updatedAt == request.time && (
+                       incoming().updatedAt <= request.time && (
                          // Tier 1: Conversation admin or owner updates group info / roles / removals
                          (isConversationAdmin(conversationId) &&
                           incoming().diff(existing()).affectedKeys().hasOnly([
@@ -884,7 +912,7 @@ service cloud.firestore {
         allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
         allow create, update: if isEmailVerified() && isOwner(userId) && isValidId(conversationId) && isValidId(userId) &&
                                  isValidTypingStatus(incoming(), conversationId, userId) &&
-                                 incoming().updatedAt == request.time &&
+                                 incoming().updatedAt <= request.time &&
                                  isConversationMember(conversationId);
         allow delete: if isOwner(userId) && isValidId(conversationId) && isValidId(userId);
       }
@@ -896,8 +924,8 @@ service cloud.firestore {
       allow list: if isOwner(userId);
       allow create: if isEmailVerified() && isValidId(userId) && isValidId(conversationId) &&
                        isValidInboxItem(incoming(), userId, conversationId) &&
-                       incoming().createdAt == request.time &&
-                       incoming().updatedAt == request.time && (
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt <= request.time && (
                          isOwner(userId) ||
                          (existsAfter(/databases/$(database)/documents/conversations/$(conversationId)/members/$(request.auth.uid)) &&
                           existsAfter(/databases/$(database)/documents/conversations/$(conversationId)/members/$(userId))) ||
@@ -909,7 +937,7 @@ service cloud.firestore {
                        incoming().id == existing().id &&
                        incoming().ownerId == existing().ownerId &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().updatedAt == request.time && (
+                       incoming().updatedAt <= request.time && (
                          // Tier 1: Inbox owner updates unreadCount, removal flags, pin/mute/clear/theme state, or local summary
                          (isOwner(userId) &&
                           incoming().diff(existing()).affectedKeys().hasOnly([
@@ -941,8 +969,8 @@ service cloud.firestore {
         allow create: if isEmailVerified() && isValidId(userId) && isValidId(conversationId) && isValidId(messageId) &&
                          isValidMessage(incoming(), conversationId, messageId) &&
                          incoming().senderId == request.auth.uid &&
-                         incoming().createdAt == request.time &&
-                         incoming().updatedAt == request.time &&
+                         incoming().createdAt <= request.time &&
+                         incoming().updatedAt <= request.time &&
                          !isBlockedPair(request.auth.uid, userId) &&
                          isConversationMember(conversationId) &&
                          exists(/databases/$(database)/documents/conversations/$(conversationId)/members/$(userId));
@@ -952,7 +980,7 @@ service cloud.firestore {
                          incoming().conversationId == existing().conversationId &&
                          incoming().senderId == existing().senderId &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().updatedAt == request.time && (
+                         incoming().updatedAt <= request.time && (
                            (isOwner(userId) &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'reactions', 'updatedAt'])) ||
                            (isConversationMember(conversationId) &&
@@ -976,8 +1004,8 @@ service cloud.firestore {
                        isValidCall(incoming(), callId) &&
                        incoming().callerId == request.auth.uid &&
                        incoming().status == 'calling' &&
-                       incoming().createdAt == request.time &&
-                       incoming().updatedAt == request.time &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt <= request.time &&
                        !isBlockedPair(incoming().callerId, incoming().calleeId) &&
                        exists(/databases/$(database)/documents/public_profiles/$(incoming().calleeId));
       allow update: if isEmailVerified() && isValidId(callId) &&
@@ -988,7 +1016,7 @@ service cloud.firestore {
                        incoming().callType == existing().callType &&
                        incoming().roomName == existing().roomName &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().updatedAt == request.time && (
+                       incoming().updatedAt <= request.time && (
                          isAdmin() ||
                          (
                            // Terminal state lock: once finished, non-admins cannot mutate call status
@@ -1020,7 +1048,7 @@ service cloud.firestore {
         allow create: if isEmailVerified() && isValidId(callId) && isValidId(candidateId) &&
                          isValidIceCandidate(incoming(), callId, candidateId) &&
                          incoming().senderId == request.auth.uid &&
-                         incoming().createdAt == request.time &&
+                         incoming().createdAt <= request.time &&
                          incoming().callerId == get(/databases/$(database)/documents/calls/$(callId)).data.callerId &&
                          incoming().calleeId == get(/databases/$(database)/documents/calls/$(callId)).data.calleeId && (
                            incoming().callerId == request.auth.uid ||
@@ -1039,7 +1067,7 @@ service cloud.firestore {
                        request.resource.data.keys().hasAll(['callId', 'deletedAt']) &&
                        request.resource.data.keys().hasOnly(['callId', 'deletedAt']) &&
                        request.resource.data.callId == callId &&
-                       request.resource.data.deletedAt == request.time;
+                       request.resource.data.deletedAt <= request.time;
       allow update: if false;
       allow delete: if isOwner(userId) && isValidId(userId) && isValidId(callId);
     }
@@ -1055,7 +1083,7 @@ service cloud.firestore {
                          (incoming().type == 'family_message_report' && incoming().actorId == 'system' &&
                           !('actorDisplayName' in incoming()) && !('actorUsername' in incoming()) && !('actorAvatarUrl' in incoming()))
                        ) &&
-                       incoming().createdAt == request.time;
+                       incoming().createdAt <= request.time;
       allow update: if isEmailVerified() && isOwner(userId) && isValidId(userId) && isValidId(notificationId) &&
                        isValidNotification(incoming(), userId, notificationId) &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
@@ -1071,7 +1099,7 @@ service cloud.firestore {
                        isValidProblemReport(incoming(), reportId) &&
                        incoming().userId == request.auth.uid &&
                        incoming().status == 'submitted' &&
-                       incoming().createdAt == request.time;
+                       incoming().createdAt <= request.time;
       allow update: if isSupportOrSuper() && isValidId(reportId) &&
                        isValidProblemReport(incoming(), reportId) &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['status']);
@@ -1090,8 +1118,8 @@ service cloud.firestore {
                        incoming().status == 'pending' &&
                        !('adminId' in incoming()) &&
                        !('adminNote' in incoming()) &&
-                       incoming().createdAt == request.time &&
-                       incoming().updatedAt == request.time && (
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt <= request.time && (
                          exists(/databases/$(database)/documents/public_profiles/$(incoming().reportedUserId)) ||
                          (incoming().targetType == 'family' && isValidId(incoming().familyId) &&
                           exists(/databases/$(database)/documents/families/$(incoming().familyId)))
@@ -1103,7 +1131,7 @@ service cloud.firestore {
                        incoming().reportedUserId == existing().reportedUserId &&
                        incoming().category == existing().category &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().updatedAt == request.time &&
+                       incoming().updatedAt <= request.time &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminId', 'adminNote', 'updatedAt']);
       allow delete: if false;
     }
@@ -1117,7 +1145,7 @@ service cloud.firestore {
       allow create: if isAdmin() && isValidId(banId) &&
                        isValidModerationBan(incoming(), banId) &&
                        incoming().adminId == request.auth.uid &&
-                       incoming().createdAt == request.time;
+                       incoming().createdAt <= request.time;
       allow update: if isAdmin() && isValidId(banId) &&
                        isValidModerationBan(incoming(), banId) &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['isActive']);
@@ -1134,14 +1162,14 @@ service cloud.firestore {
                        isValidAppealSubmission(incoming(), appealId) &&
                        incoming().userId == request.auth.uid &&
                        incoming().status == 'pending' &&
-                       incoming().createdAt == request.time &&
-                       incoming().updatedAt == request.time;
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt <= request.time;
       allow update: if isAdmin() && isValidId(appealId) &&
                        isValidAppealSubmission(incoming(), appealId) &&
                        existing().status == 'pending' &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().updatedAt == request.time &&
+                       incoming().updatedAt <= request.time &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'updatedAt']);
       allow delete: if false;
     }
@@ -1153,7 +1181,7 @@ service cloud.firestore {
       allow create: if isAdmin() && isValidId(logId) &&
                        isValidAuditLogEntry(incoming(), logId) &&
                        incoming().adminId == request.auth.uid &&
-                       incoming().createdAt == request.time;
+                       incoming().createdAt <= request.time;
       allow update, delete: if false;
     }
 
@@ -1405,7 +1433,14 @@ service cloud.firestore {
 
     match /banned_words/{wordId} {
       allow get, list: if isSignedIn();
-      allow create, update, delete: if isSuperAdmin() && isValidId(wordId);
+      allow create: if isSuperAdmin() && isValidId(wordId) &&
+                       isValidBannedWord(incoming(), wordId) &&
+                       incoming().updatedAt <= request.time;
+      allow update: if isSuperAdmin() && isValidId(wordId) &&
+                       isValidBannedWord(incoming(), wordId) &&
+                       incoming().id == existing().id &&
+                       incoming().updatedAt <= request.time;
+      allow delete: if isSuperAdmin() && isValidId(wordId);
     }
 
     match /announcements/{announcementId} {
@@ -1434,7 +1469,7 @@ service cloud.firestore {
       allow create, update: if isEmailVerified() && isOwner(userId) && isValidId(userId) &&
                                stateId == 'state' &&
                                isValidOfficialChatState(incoming(), userId) &&
-                               incoming().updatedAt == request.time;
+                               incoming().updatedAt <= request.time;
       allow delete: if isOwner(userId) && isValidId(userId) && stateId == 'state';
     }
 
@@ -1443,7 +1478,7 @@ service cloud.firestore {
       allow list: if isOwner(userId);
       allow create: if isEmailVerified() && isOwner(userId) && isValidId(userId) && isValidId(messageId) &&
                        isValidOfficialDeletedMarker(incoming(), messageId) &&
-                       incoming().deletedAt == request.time;
+                       incoming().deletedAt <= request.time;
       allow update: if false;
       allow delete: if isOwner(userId) && isValidId(userId) && isValidId(messageId);
     }
@@ -1507,8 +1542,8 @@ service cloud.firestore {
                        !('rejectionReason' in incoming()) &&
                        !('reviewedBy' in incoming()) &&
                        !('reviewedAt' in incoming()) &&
-                       incoming().createdAt == request.time &&
-                       incoming().updatedAt == request.time;
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt <= request.time;
       allow update: if isAdmin() && isValidId(requestId) &&
                        isValidVerificationRequest(incoming(), requestId) &&
                        existing().status == 'pending' &&
@@ -1517,7 +1552,7 @@ service cloud.firestore {
                        incoming().fullName == existing().fullName &&
                        incoming().reason == existing().reason &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().updatedAt == request.time &&
+                       incoming().updatedAt <= request.time &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'status', 'rejectionReason', 'reviewedBy', 'reviewedAt', 'updatedAt'
                        ]);

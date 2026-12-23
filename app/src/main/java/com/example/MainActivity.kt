@@ -34,8 +34,13 @@ import com.example.ui.auth.OnboardingScreen
 import com.example.ui.auth.TwoStepChallengeScreen
 import com.example.ui.auth.VerifyEmailScreen
 import com.example.ads.AdMobService
+import com.example.data.model.AdminRole
 import com.example.data.model.CallType
+import com.example.data.model.FollowRelationState
 import com.example.data.model.NotificationType
+import com.example.moderation.ReportContext
+import com.example.moderation.ReportSources
+import com.example.moderation.ReportTargetType
 import com.example.ui.calls.AudioCallScreen
 import com.example.ui.calls.CallEndedPanel
 import com.example.ui.calls.CallsViewModel
@@ -50,9 +55,14 @@ import com.example.ui.family.FamilyReportModal
 import com.example.ui.family.FamilyViewModel
 import com.example.ui.family.JoinFamilyModal
 import com.example.ui.family.ShareInviteDmModal
+import com.example.ui.moderation.AccountRestoredModal
+import com.example.ui.moderation.AppealFlowModal
 import com.example.ui.moderation.BannedScreen
+import com.example.ui.moderation.ModerationTemplatesModal
 import com.example.ui.moderation.OfficialChatWindow
 import com.example.ui.moderation.SupportTicketsModal
+import com.example.ui.moderation.UnderMaintenanceScreen
+import com.example.ui.moderation.WarningsBannerModal
 import com.example.ui.notifications.NotificationCenterModal
 import com.example.ui.notifications.NotificationsViewModel
 import com.example.ui.chat.BubbleStylePickerModal
@@ -152,7 +162,8 @@ class MainActivity : ComponentActivity() {
                 chatVm.attachSession(
                     userId = state.currentUser?.id,
                     tokenGetter = { state.currentToken },
-                    toastCallback = { msg, tone -> viewModel.showToast(msg, tone) }
+                    toastCallback = { msg, tone -> viewModel.showToast(msg, tone) },
+                    appLangCode = state.languageCode
                 )
                 callsVm.attachSession(
                     userId = state.currentUser?.id,
@@ -181,7 +192,8 @@ class MainActivity : ComponentActivity() {
                     username = state.currentProfile?.username.orEmpty(),
                     displayName = state.currentProfile?.displayName ?: "User",
                     tokenGetter = { state.currentToken },
-                    toastCallback = { msg, tone -> viewModel.showToast(msg, tone) }
+                    toastCallback = { msg, tone -> viewModel.showToast(msg, tone) },
+                    onForceLogoutCallback = { viewModel.signOut() }
                 )
             }
 
@@ -213,6 +225,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            LaunchedEffect(state.languageCode) {
+                chatVm.updateAppLanguage(state.languageCode)
+            }
+
             LaunchedEffect(callsState.activeCall != null, callsState.callEnded != null) {
                 if (callsState.activeCall != null || callsState.callEnded != null) {
                     adMobService.initialize(applicationContext)
@@ -239,6 +255,7 @@ class MainActivity : ComponentActivity() {
                         val user = state.currentUser
                         val profile = state.currentProfile
                         val isAuthedAndComplete = user != null && profile != null && profile.isCompleteForOnboarding
+                        val isUnderMaintenance = adminState.runtimeConfig.maintenanceMode && adminState.availableRole == AdminRole.NONE
                         val viewingSocialOverlay = isAuthedAndComplete &&
                             (socialState.activeUserProfile != null || socialState.showAddFriends || chatState.activeConversation != null || familyState.activeFamily != null || adminState.showAdminPanel || adminState.showOfficialChat)
 
@@ -250,10 +267,25 @@ class MainActivity : ComponentActivity() {
                                     onClose = adminVm::closeAdminPanel
                                 )
                             }
+                            isUnderMaintenance -> {
+                                UnderMaintenanceScreen(
+                                    message = adminState.runtimeConfig.maintenanceMessage,
+                                    isChecking = adminState.isCheckingMaintenance,
+                                    showSignOut = user != null,
+                                    onCheckStatus = adminVm::checkMaintenanceStatus,
+                                    onSignOut = viewModel::signOut
+                                )
+                            }
                             user != null && adminState.myModeration.isBlockedAtLogin -> {
                                 BannedScreen(
                                     moderation = adminState.myModeration,
                                     onSubmitAppeal = adminVm::submitAppeal,
+                                    onOpenAppealFlow = adminVm::openAppealFlow,
+                                    onPollRestoration = {
+                                        adminVm.checkBanExpirationForPolling {
+                                            viewModel.refreshFoundationChecks(showToast = false)
+                                        }
+                                    },
                                     onSignOut = viewModel::signOut
                                 )
                             }
@@ -357,6 +389,21 @@ class MainActivity : ComponentActivity() {
                                         callsVm.dismissCallEnded()
                                         chatVm.openDirectChat(summary.peerUserId)
                                     },
+                                    onReportPeer = {
+                                        callsVm.dismissCallEnded()
+                                        socialVm.openReportModal(
+                                            target = com.example.data.model.SocialUserCard(
+                                                id = summary.peerUserId,
+                                                username = summary.peerUsername.ifBlank { "user" },
+                                                displayName = summary.peerDisplayName,
+                                                avatarUrl = summary.peerAvatarUrl
+                                            ),
+                                            context = ReportContext(
+                                                targetType = ReportTargetType.USER,
+                                                source = ReportSources.CALL
+                                            )
+                                        )
+                                    },
                                     onClose = callsVm::dismissCallEnded
                                 )
                             }
@@ -410,13 +457,20 @@ class MainActivity : ComponentActivity() {
                                     onSetDisappearing = chatVm::setDisappearing,
                                     onOpenThemePicker = chatVm::openThemePicker,
                                     onOpenBubblePicker = chatVm::openBubblePicker,
+                                    onToggleAutoTranslate = chatVm::toggleChatAutoTranslate,
+                                    onOpenChatTranslateLanguage = chatVm::openChatTranslateLanguageModal,
                                     onReportChat = {
                                         val otherId = conv.otherUserId ?: conv.ownerId
                                         socialVm.openReportModal(
-                                            com.example.data.model.SocialUserCard(
+                                            target = com.example.data.model.SocialUserCard(
                                                 id = otherId,
                                                 username = conv.username.ifBlank { "chat" },
                                                 displayName = conv.title
+                                            ),
+                                            context = ReportContext(
+                                                targetType = ReportTargetType.USER,
+                                                source = ReportSources.CHAT,
+                                                conversationId = conv.id
                                             )
                                         )
                                     },
@@ -549,8 +603,29 @@ class MainActivity : ComponentActivity() {
                                     notificationSettings = notificationsState.settings,
                                     onUpdateNotificationSettings = notificationsVm::updateSettings,
                                     myModeration = adminState.myModeration,
+                                    accountStatusBundle = adminState.accountStatusBundle,
+                                    warningThreshold = adminState.runtimeConfig.warningThreshold,
+                                    isExportingData = adminState.isExportingData,
                                     myTickets = adminState.myTickets,
                                     onSubmitAppeal = adminVm::submitAppeal,
+                                    onOpenAppealFlow = adminVm::openAppealFlow,
+                                    onOpenTemplates = adminVm::openTemplatesModal,
+                                    onExportData = {
+                                        adminVm.exportMyData { json ->
+                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/json"
+                                                putExtra(Intent.EXTRA_SUBJECT, "LiveConnect Account Data Export")
+                                                putExtra(Intent.EXTRA_TEXT, json)
+                                            }
+                                            startActivity(Intent.createChooser(shareIntent, "Save or Share Account Data"))
+                                            viewModel.showToast("Account data export ready")
+                                        }
+                                    },
+                                    onDeactivateAccount = {
+                                        adminVm.temporarilyDeactivateAccount {
+                                            viewModel.signOut()
+                                        }
+                                    },
                                     onCreateSupportTicket = adminVm::createSupportTicket,
                                     onReplySupportTicket = adminVm::replySupportTicketAsUser,
                                     onCloseSupportTicket = adminVm::closeSupportTicketAsUser,
@@ -627,6 +702,31 @@ class MainActivity : ComponentActivity() {
                                     onDeleteCall = callsVm::deleteCall,
                                     onClearAllCalls = callsVm::clearAllCalls,
                                     onSelectCallDetail = callsVm::selectCallDetail,
+                                    onReportCall = { rec ->
+                                        socialVm.openReportModal(
+                                            target = com.example.data.model.SocialUserCard(
+                                                id = rec.peerUserId,
+                                                username = rec.peerUsername.ifBlank { "user" },
+                                                displayName = rec.peerDisplayName,
+                                                avatarUrl = rec.peerAvatarUrl,
+                                                isVerified = rec.peerIsVerified
+                                            ),
+                                            context = ReportContext(
+                                                targetType = ReportTargetType.USER,
+                                                source = ReportSources.CALL
+                                            )
+                                        )
+                                    },
+                                    onReportSearchUser = { card ->
+                                        socialVm.openReportModal(
+                                            target = card,
+                                            context = ReportContext(
+                                                targetType = ReportTargetType.USER,
+                                                source = ReportSources.SEARCH,
+                                                alreadyBlocked = card.relation == FollowRelationState.BlockedByMe
+                                            )
+                                        )
+                                    },
                                     notificationsState = notificationsState,
                                     onOpenNotifications = notificationsVm::openCenter,
                                     onDismissPushBanner = notificationsVm::dismissPushBanner,
@@ -722,6 +822,9 @@ class MainActivity : ComponentActivity() {
                             socialState.reportTarget?.let { target ->
                                 ReportUserModal(
                                     target = target,
+                                    context = socialState.reportContext,
+                                    isSubmitting = socialState.isReportSubmitting,
+                                    submissionResult = socialState.lastReportResult,
                                     onSubmit = socialVm::submitUserReport,
                                     onDismiss = socialVm::closeReportModal
                                 )
@@ -767,6 +870,13 @@ class MainActivity : ComponentActivity() {
                                 TranslateLanguageModal(
                                     onSelect = { lang -> chatVm.translateMessage(targetMsg, lang) },
                                     onDismiss = chatVm::closeTranslateModal
+                                )
+                            }
+
+                            if (chatState.showChatTranslateLangModal) {
+                                TranslateLanguageModal(
+                                    onSelect = chatVm::setChatTranslateLanguage,
+                                    onDismiss = chatVm::closeChatTranslateLanguageModal
                                 )
                             }
 
@@ -852,6 +962,17 @@ class MainActivity : ComponentActivity() {
                                         username = msg.senderUsername.ifBlank { "user" },
                                         displayName = msg.senderDisplayName.ifBlank { "User" }
                                     ),
+                                    context = ReportContext(
+                                        targetType = ReportTargetType.MESSAGE,
+                                        source = ReportSources.CHAT,
+                                        conversationId = msg.conversationId,
+                                        reportedMessageId = msg.id,
+                                        reportedMessagePreview = msg.content.take(240),
+                                        reportedMessageContent = msg.content,
+                                        reportedMessageTimestamp = msg.createdAt
+                                    ),
+                                    isSubmitting = chatState.isReportSubmitting,
+                                    submissionResult = chatState.reportMessageResult,
                                     onSubmit = chatVm::submitMessageReport,
                                     onDismiss = chatVm::closeReportMessage
                                 )
@@ -1005,10 +1126,47 @@ class MainActivity : ComponentActivity() {
                                 FamilyReportModal(
                                     familyName = familyState.activeFamily!!.name,
                                     targetMessage = familyState.reportMessageTarget,
+                                    isSubmitting = familyState.isReportSubmitting,
+                                    submissionResult = familyState.reportSubmissionResult,
                                     onSubmit = familyVm::submitReport,
                                     onDismiss = familyVm::closeReportModal
                                 )
                             }
+                        }
+
+                        // Global Safety, Warning, Restoration & Appeal Modals
+                        if (adminState.showWarningsModal && user != null && !isUnderMaintenance && !adminState.myModeration.isBlockedAtLogin) {
+                            WarningsBannerModal(
+                                warnings = adminState.unreadWarnings,
+                                onAcknowledge = adminVm::acknowledgeAllUnreadWarnings
+                            )
+                        }
+
+                        if (adminState.showRestoredModal && user != null && !isUnderMaintenance && !adminState.myModeration.isBlockedAtLogin) {
+                            AccountRestoredModal(
+                                strikeCount = adminState.myModeration.strikeCount,
+                                threshold = adminState.runtimeConfig.warningThreshold,
+                                onContinue = adminVm::dismissRestoredNotice
+                            )
+                        }
+
+                        if (adminState.showAppealFlowModal && user != null) {
+                            AppealFlowModal(
+                                moderation = adminState.myModeration,
+                                appeals = adminState.appealsHistory,
+                                isSubmitting = adminState.isAppealSubmitting,
+                                onSubmit = { reasonText, fileBytes, fileName, mimeType ->
+                                    adminVm.submitAppealWithEvidence(reasonText, fileBytes, fileName, mimeType)
+                                },
+                                onDismiss = adminVm::closeAppealFlow
+                            )
+                        }
+
+                        if (adminState.showTemplatesModal) {
+                            ModerationTemplatesModal(
+                                templates = adminState.templates,
+                                onDismiss = adminVm::closeTemplatesModal
+                            )
                         }
 
                         // Global toast host for auth/onboarding/settings/social overlays

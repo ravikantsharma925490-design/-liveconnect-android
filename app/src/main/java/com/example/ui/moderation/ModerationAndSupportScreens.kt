@@ -37,8 +37,14 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.SupportAgent
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.MailOutline
+import androidx.compose.material.icons.outlined.PauseCircle
+import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -52,6 +58,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +72,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.model.AccountModerationStatus
+import com.example.data.model.AccountStatusBundle
 import com.example.data.model.AdminConstants
 import com.example.data.model.AnnouncementItem
 import com.example.data.model.OfficialMessageItem
@@ -76,17 +84,27 @@ import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusInfo
 import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
+import kotlinx.coroutines.delay
 
 @Composable
 fun BannedScreen(
     moderation: AccountModerationStatus,
     onSubmitAppeal: (String, () -> Unit) -> Unit,
+    onOpenAppealFlow: () -> Unit = {},
+    onPollRestoration: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     var appealText by remember { mutableStateOf("") }
     val isPermanent = moderation.status == "disabled"
     val badgeColor = if (isPermanent) StatusError else StatusWarning
     val badgeText = if (isPermanent) "Permanent Ban · Disabled" else "Temporary Suspension"
+
+    LaunchedEffect(moderation.status) {
+        while (moderation.status == "suspended" || moderation.status == "disabled") {
+            delay(12_000L)
+            onPollRestoration()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -126,7 +144,6 @@ fun BannedScreen(
             }
         }
 
-        // Appeal status or form (1 pending appeal at a time)
         val latest = moderation.latestAppeal
         if (latest != null) {
             val appColor = when (latest.status) {
@@ -149,6 +166,16 @@ fun BannedScreen(
             }
         }
 
+        Button(
+            onClick = onOpenAppealFlow,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("open_appeal_center_button")
+        ) {
+            Icon(Icons.Outlined.Gavel, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Open Appeal & Verification Center")
+        }
+
         if (moderation.canAppeal) {
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -156,10 +183,10 @@ fun BannedScreen(
                 modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp))
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Appeal / Request Review", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("Quick Appeal", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     OutlinedTextField(
                         value = appealText,
-                        onValueChange = { if (it.length <= 1000) appealText = it },
+                        onValueChange = { if (it.length <= 2000) appealText = it },
                         label = { Text("Explain why your account should be restored") },
                         minLines = 3,
                         modifier = Modifier.fillMaxWidth().testTag("appeal_reason_input")
@@ -168,7 +195,7 @@ fun BannedScreen(
                         onClick = { onSubmitAppeal(appealText) { appealText = "" } },
                         enabled = appealText.trim().length >= 10,
                         modifier = Modifier.fillMaxWidth().height(48.dp).testTag("submit_appeal_button")
-                    ) { Text("Submit Appeal") }
+                    ) { Text("Submit Quick Appeal") }
                 }
             }
         }
@@ -346,38 +373,156 @@ fun OfficialChatWindow(
 @Composable
 fun AccountStatusAndStrikesPane(
     moderation: AccountModerationStatus,
-    onSubmitAppeal: (String, () -> Unit) -> Unit
+    bundle: AccountStatusBundle = AccountStatusBundle(moderation = moderation),
+    warningThreshold: Int = 3,
+    isExportingData: Boolean = false,
+    onSubmitAppeal: (String, () -> Unit) -> Unit = { _, _ -> },
+    onOpenAppealFlow: () -> Unit = {},
+    onOpenTemplates: () -> Unit = {},
+    onExportData: () -> Unit = {},
+    onDeactivateAccount: () -> Unit = {}
 ) {
-    var appealText by remember { mutableStateOf("") }
+    var showDeactivateConfirm by remember { mutableStateOf(false) }
     val statusColor = when (moderation.status) {
         "active" -> StatusSuccess
         "restricted" -> StatusWarning
         else -> StatusError
     }
 
+    val ladderSteps = listOf(
+        "Good Standing" to "0 strikes · Full access",
+        "Warning" to "Formal safety notice recorded",
+        "Restricted" to "Messaging & calling paused",
+        "Suspended" to "Temporary full lock",
+        "Disabled" to "Permanent ban · 30-day review"
+    )
+    val activeStepIdx = when (moderation.status) {
+        "disabled" -> 4
+        "suspended" -> 3
+        "restricted" -> 2
+        else -> if (moderation.strikeCount > 0 || moderation.warnings.isNotEmpty()) 1 else 0
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // 1. Account Status Banner
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = MaterialTheme.colorScheme.surfaceContainer,
             modifier = Modifier.fillMaxWidth().border(1.dp, statusColor.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Status: ${moderation.status.uppercase()}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = statusColor)
-                Text("Strike Count: ${moderation.strikeCount} / 3", style = MaterialTheme.typography.bodyMedium)
-                Text("Strike 1: Warning · Strike 2: Restricted · Strike 3: Temporary Suspension · Next: Permanent Ban", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Outlined.VerifiedUser, contentDescription = null, tint = statusColor)
+                        Text("Status: ${moderation.status.uppercase()}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = statusColor)
+                    }
+                    Text("Strikes: ${moderation.strikeCount} / $warningThreshold", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                }
+                if (!moderation.banReason.isNullOrBlank()) {
+                    Text("Note: ${moderation.banReason}", style = MaterialTheme.typography.bodySmall)
+                }
                 moderation.restrictedUntil?.let { Text("Restriction ends: ${it.take(10)}", style = MaterialTheme.typography.bodySmall, color = StatusWarning) }
                 moderation.banUntil?.let { Text("Suspension ends: ${it.take(10)}", style = MaterialTheme.typography.bodySmall, color = StatusError) }
+                Button(
+                    onClick = onOpenAppealFlow,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("status_request_review_button")
+                ) {
+                    Icon(Icons.Outlined.Gavel, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (moderation.latestAppeal?.status == "pending") "Track Appeal Status" else "Request Review / Appeal")
+                }
             }
         }
 
-        if (moderation.warnings.isNotEmpty()) {
-            Text("Warnings History", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        // 2. 5-Step Strike Enforcement Ladder
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("5-Step Strike Enforcement Ladder", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                ladderSteps.forEachIndexed { idx, (title, sub) ->
+                    val isCurrent = idx == activeStepIdx
+                    val rungColor = when {
+                        idx <= 0 -> StatusSuccess
+                        idx in 1..2 -> StatusWarning
+                        else -> StatusError
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isCurrent) rungColor.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface)
+                            .border(
+                                1.dp,
+                                if (isCurrent) rungColor else MaterialTheme.colorScheme.outlineVariant,
+                                RoundedCornerShape(10.dp)
+                            )
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("${idx + 1}. $title", style = MaterialTheme.typography.bodyMedium, fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium)
+                            Text(sub, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (isCurrent) {
+                            Text("CURRENT", style = MaterialTheme.typography.labelSmall, color = rungColor, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 6-Item Feature Permission Grid
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Feature Permissions", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                bundle.permissions.chunked(2).forEach { pair ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        pair.forEach { perm ->
+                            val c = if (perm.allowed) StatusSuccess else StatusError
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                modifier = Modifier.weight(1f).border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(perm.label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                    Text(perm.detail, style = MaterialTheme.typography.labelSmall, color = c, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+
+        // 4. Warnings & Enforcement History
+        if (moderation.warnings.isNotEmpty() || bundle.history.isNotEmpty()) {
+            Text("Violations & History", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
             moderation.warnings.forEach { w ->
                 Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(12.dp)) {
-                        Text(ModerationService.ruleLabel(w.ruleBroken), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = StatusWarning)
+                        Text("Warning · ${ModerationService.ruleLabel(w.ruleBroken)}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = StatusWarning)
                         Text(w.reason, style = MaterialTheme.typography.bodySmall)
                         Text(w.createdAt.take(10), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+                    }
+                }
+            }
+            bundle.history.forEach { h ->
+                Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("${h.actionType.uppercase()} (${h.statusApplied}) · ${ModerationService.ruleLabel(h.ruleBroken)}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = StatusInfo)
+                        if (h.reason.isNotBlank()) Text(h.reason, style = MaterialTheme.typography.bodySmall)
+                        Text(h.createdAt.take(10), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
                     }
                 }
             }
@@ -393,20 +538,63 @@ fun AccountStatusAndStrikesPane(
             }
         }
 
-        if (moderation.canAppeal) {
-            OutlinedTextField(
-                value = appealText,
-                onValueChange = { appealText = it },
-                label = { Text("Appeal / Request Review") },
-                minLines = 2,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Button(
-                onClick = { onSubmitAppeal(appealText) { appealText = "" } },
-                enabled = appealText.trim().length >= 10,
-                modifier = Modifier.fillMaxWidth().height(48.dp)
-            ) { Text("Submit Appeal") }
+        // 5. Data Export, Templates & Temporary Deactivation
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        OutlinedButton(
+            onClick = onExportData,
+            enabled = !isExportingData,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("export_data_button")
+        ) {
+            if (isExportingData) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            } else {
+                Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Download Your Data (JSON)")
+            }
         }
+        OutlinedButton(
+            onClick = onOpenTemplates,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("open_templates_button")
+        ) {
+            Icon(Icons.Outlined.MailOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Email & Notification Templates")
+        }
+        OutlinedButton(
+            onClick = { showDeactivateConfirm = true },
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("deactivate_account_button")
+        ) {
+            Icon(Icons.Outlined.PauseCircle, contentDescription = null, tint = StatusError, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Temporarily Deactivate Account", color = StatusError)
+        }
+    }
+
+    if (showDeactivateConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeactivateConfirm = false },
+            title = { Text("Temporarily Deactivate Account?") },
+            text = { Text("Your profile will be hidden and all active sessions will be signed out until you sign back in.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeactivateConfirm = false
+                        onDeactivateAccount()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                    modifier = Modifier.height(48.dp)
+                ) { Text("Deactivate") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeactivateConfirm = false }, modifier = Modifier.height(48.dp)) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

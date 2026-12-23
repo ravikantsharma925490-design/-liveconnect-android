@@ -158,6 +158,8 @@ fun LiveConnectShell(
     onDeleteCall: (String) -> Unit = {},
     onClearAllCalls: () -> Unit = {},
     onSelectCallDetail: (CallRecord?) -> Unit = {},
+    onReportCall: (CallRecord) -> Unit = {},
+    onReportSearchUser: (SocialUserCard) -> Unit = {},
     notificationsState: NotificationsUiState = NotificationsUiState(),
     onOpenNotifications: () -> Unit = {},
     onDismissPushBanner: () -> Unit = {},
@@ -237,7 +239,8 @@ fun LiveConnectShell(
                         onStartCall = onStartCall,
                         onDeleteCall = onDeleteCall,
                         onClearAll = onClearAllCalls,
-                        onSelectDetail = onSelectCallDetail
+                        onSelectDetail = onSelectCallDetail,
+                        onReportCall = onReportCall
                     )
                 }
                 active == LiveConnectTab.Family && state.currentUser != null -> {
@@ -260,7 +263,8 @@ fun LiveConnectShell(
                         onFollow = onFollowUser,
                         onUnfollow = onUnfollowUser,
                         onCancelRequest = onCancelFollowRequest,
-                        onRefresh = onRefreshSearch
+                        onRefresh = onRefreshSearch,
+                        onReportUser = onReportSearchUser
                     )
                 }
                 active == LiveConnectTab.Profile && state.currentUser != null && state.currentProfile != null -> {

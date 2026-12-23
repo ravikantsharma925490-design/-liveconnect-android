@@ -67,14 +67,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.example.data.model.FAMILY_REPORT_OPTIONS
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material3.CircularProgressIndicator
 import com.example.data.model.FamilyConstants
 import com.example.data.model.FamilyMessage
 import com.example.data.model.SocialUserCard
+import com.example.moderation.ReportSeverity
+import com.example.moderation.ReportSubmissionResult
+import com.example.moderation.USER_REPORT_CATEGORIES
 import com.example.ui.chat.rememberDecodedBitmap
 import com.example.ui.social.UserAvatar
 import com.example.ui.social.VerifiedBadge
 import com.example.ui.theme.StatusError
+import com.example.ui.theme.StatusSuccess
+import com.example.ui.theme.StatusWarning
 import java.io.File
 import java.io.FileOutputStream
 
@@ -402,11 +409,13 @@ fun JoinFamilyModal(
 fun FamilyReportModal(
     familyName: String,
     targetMessage: FamilyMessage?,
+    isSubmitting: Boolean = false,
+    submissionResult: ReportSubmissionResult? = null,
     onSubmit: (categoryKey: String, details: String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var selectedKey by remember { mutableStateOf(FAMILY_REPORT_OPTIONS.first().key) }
-    var details by remember { mutableStateOf("") }
+    var selectedKey by remember(familyName, targetMessage?.id) { mutableStateOf(USER_REPORT_CATEGORIES.first().id) }
+    var details by remember(familyName, targetMessage?.id) { mutableStateOf("") }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -418,7 +427,7 @@ fun FamilyReportModal(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 24.dp)
-                .heightIn(max = 660.dp)
+                .heightIn(max = 680.dp)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -443,69 +452,153 @@ fun FamilyReportModal(
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                LazyColumn(
-                    modifier = Modifier.weight(1f, fill = false).padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    if (targetMessage != null) {
-                        item {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = "${targetMessage.senderName}: ${targetMessage.content.take(140)}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(10.dp)
-                                )
-                            }
-                        }
-                    }
-                    items(FAMILY_REPORT_OPTIONS, key = { it.key }) { opt ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { selectedKey = opt.key }
-                                .padding(horizontal = 6.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(selected = selectedKey == opt.key, onClick = { selectedKey = opt.key })
-                            Spacer(Modifier.width(6.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(opt.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                                Text(opt.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                    }
-                    item {
-                        OutlinedTextField(
-                            value = details,
-                            onValueChange = { if (it.length <= 500) details = it },
-                            label = { Text("Additional details (optional)") },
-                            maxLines = 4,
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 8.dp)
-                        )
-                    }
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    TextButton(onClick = onDismiss, modifier = Modifier.weight(1f).height(48.dp)) {
-                        Text("Cancel")
-                    }
-                    Button(
-                        onClick = { onSubmit(selectedKey, details.trim()) },
-                        colors = ButtonDefaults.buttonColors(containerColor = StatusError),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f).height(48.dp).testTag("family_report_submit")
+                if (submissionResult != null) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Text("Submit Report")
+                        Icon(
+                            imageVector = if (submissionResult.isDuplicate) Icons.Outlined.Info else Icons.Outlined.CheckCircle,
+                            contentDescription = null,
+                            tint = if (submissionResult.isDuplicate) StatusWarning else StatusSuccess,
+                            modifier = Modifier.size(48.dp)
+                        )
+                        Text(
+                            text = if (submissionResult.isDuplicate) "Already Reported" else "Report Submitted",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = submissionResult.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ) {
+                            Text(
+                                text = "Reference ID: ${submissionResult.reportId}",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            )
+                        }
+                        Button(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().height(48.dp)
+                        ) {
+                            Text("Done")
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f, fill = false).padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (targetMessage != null) {
+                            item {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            text = "${targetMessage.senderName} · ${targetMessage.createdAt.take(16).replace('T', ' ')}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = targetMessage.content.take(200),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        items(USER_REPORT_CATEGORIES, key = { it.id }) { cat ->
+                            val selected = selectedKey == cat.id
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .border(
+                                        1.dp,
+                                        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                        RoundedCornerShape(12.dp)
+                                    )
+                                    .clickable { selectedKey = cat.id }
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(selected = selected, onClick = { selectedKey = cat.id })
+                                Spacer(Modifier.width(6.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(cat.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                        if (cat.isZeroTolerance) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(StatusError.copy(alpha = 0.16f))
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            ) {
+                                                Text("Zero Tolerance", style = MaterialTheme.typography.labelSmall, color = StatusError, fontWeight = FontWeight.Bold)
+                                            }
+                                        } else if (cat.severity == ReportSeverity.HIGH) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(StatusWarning.copy(alpha = 0.16f))
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            ) {
+                                                Text("High", style = MaterialTheme.typography.labelSmall, color = StatusWarning)
+                                            }
+                                        }
+                                    }
+                                    Text(cat.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                        item {
+                            OutlinedTextField(
+                                value = details,
+                                onValueChange = { if (it.length <= 1000) details = it },
+                                label = { Text("Additional details (optional)") },
+                                supportingText = { Text("${details.length} / 1000") },
+                                minLines = 2,
+                                maxLines = 4,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        TextButton(onClick = onDismiss, enabled = !isSubmitting, modifier = Modifier.weight(1f).height(48.dp)) {
+                            Text("Cancel")
+                        }
+                        Button(
+                            onClick = { onSubmit(selectedKey, details.trim()) },
+                            enabled = !isSubmitting,
+                            colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("family_report_submit")
+                        ) {
+                            if (isSubmitting) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onError)
+                            } else {
+                                Text("Submit Report")
+                            }
+                        }
                     }
                 }
             }
