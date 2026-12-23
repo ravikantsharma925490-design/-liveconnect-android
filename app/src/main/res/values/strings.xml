@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">LiveConnect</string>
     <string name="firebase_project_id">liveconnect-android</string>
-    <string name="api_base_url">https://live-connect-qh01.onrender.com</string>
+    <string name="api_base_url">https://liveconnect-android.onrender.com</string>
 
     <!-- Navigation Tabs -->
     <string name="tab_messages">Messages</string>

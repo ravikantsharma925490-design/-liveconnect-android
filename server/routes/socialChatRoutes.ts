@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import crypto from 'node:crypto';
 import {
   db,
   findMatchedBannedWords,
@@ -47,6 +48,11 @@ function isBlockedBetween(a: string, b: string): boolean {
 
 // ---------- PROFILES & SOCIAL ----------
 
+function hashPhonePrivate(phone: string): string {
+  const secret = process.env.PHONE_HASH_SECRET || 'liveconnect-phone-salt-v1';
+  return crypto.createHmac('sha256', secret).update(phone.replace(/\s+/g, '').trim()).digest('hex');
+}
+
 socialChatRouter.get('/profiles/me', requireAuth, (req: AuthedRequest, res) => {
   const me = req.authUser!.id;
   const row = db.prepare('SELECT * FROM profiles WHERE id = ?').get(me) as DbProfileRow | undefined;
@@ -56,9 +62,26 @@ socialChatRouter.get('/profiles/me', requireAuth, (req: AuthedRequest, res) => {
   const followingCount = Number(
     (db.prepare('SELECT COUNT(*) as cnt FROM follows WHERE follower_id = ?').get(me) as { cnt: number })?.cnt || 0
   );
+  const needsProfileCompletion = !row?.phone_number || !row?.age || Number(row.age) < 18;
   res.json({
     ok: true,
-    profile: row ? { ...formatProfile(row), findFriendsEnabled: Boolean(row.find_friends_enabled), useMyLocation: Boolean(row.use_my_location), city: row.city || null } : null,
+    profile: row
+      ? {
+          ...formatProfile(row),
+          findFriendsEnabled: Boolean(row.find_friends_enabled),
+          useMyLocation: Boolean(row.use_my_location),
+          city: row.city || null,
+          followersCount,
+          followingCount
+        }
+      : null,
+    selfMeta: {
+      email: req.authUser!.email,
+      phoneNumber: row?.phone_number || null,
+      age: row?.age ? Number(row.age) : null,
+      cloudinaryPublicId: row?.cloudinary_public_id || null,
+      needsProfileCompletion
+    },
     followersCount,
     followingCount
   });
@@ -72,7 +95,8 @@ socialChatRouter.patch('/profiles/me', requireAuth, (req: AuthedRequest, res) =>
     return;
   }
 
-  const nextUsername = req.body?.username ? cleanUsername(String(req.body.username)) : current.username;
+  const body = req.body || {};
+  const nextUsername = body.username !== undefined ? cleanUsername(String(body.username)) : current.username;
   if (nextUsername.length < 3) {
     res.status(400).json({ error: 'Username must be at least 3 characters' });
     return;
@@ -85,32 +109,116 @@ socialChatRouter.patch('/profiles/me', requireAuth, (req: AuthedRequest, res) =>
     }
   }
 
-  if (req.body?.bubbleStyle) {
+  const rawDisplayName = body.displayName ?? body.display_name;
+  const nextDisplayName =
+    rawDisplayName !== undefined ? String(rawDisplayName).trim().slice(0, 80) : current.display_name;
+  const nextBio = body.bio !== undefined ? String(body.bio).trim().slice(0, 300) : current.bio;
+
+  const matched = findMatchedBannedWords(`${nextDisplayName || ''} ${nextUsername} ${nextBio || ''}`).filter(
+    (m) => m.action === 'block'
+  );
+  if (matched.length > 0) {
+    res.status(400).json({ error: 'Your profile text contains restricted wording. Please revise it.' });
+    return;
+  }
+
+  const rawBubbleStyle = body.bubbleStyle ?? body.bubble_style;
+  if (rawBubbleStyle) {
     try {
-      updateProfileBubbleStyle(me, String(req.body.bubbleStyle));
+      updateProfileBubbleStyle(me, String(rawBubbleStyle));
     } catch {
       res.status(400).json({ error: 'Invalid chat bubble style id' });
       return;
     }
   }
 
+  const rawPhone = body.phoneNumber ?? body.phone_number;
+  let nextPhone = current.phone_number;
+  let nextPhoneHash = current.phone_hash;
+  if (rawPhone !== undefined) {
+    const cleanedPhone = String(rawPhone || '').replace(/\s+/g, '').trim();
+    if (cleanedPhone) {
+      const digitsOnly = cleanedPhone.replace(/\D/g, '');
+      if (digitsOnly.length < 7 || digitsOnly.length > 15) {
+        res.status(400).json({ error: 'Enter a valid phone number (7–15 digits).' });
+        return;
+      }
+      const pHash = hashPhonePrivate(cleanedPhone);
+      const conflict = db
+        .prepare('SELECT id FROM profiles WHERE (phone_number = ? OR phone_hash = ?) AND id != ? LIMIT 1')
+        .get(cleanedPhone, pHash, me) as { id: string } | undefined;
+      if (conflict) {
+        res.status(409).json({ error: 'This phone number is already linked to another account.' });
+        return;
+      }
+      nextPhone = cleanedPhone;
+      nextPhoneHash = pHash;
+      db.prepare('UPDATE users SET phone = ?, updated_at = ? WHERE id = ?').run(cleanedPhone, nowIso(), me);
+    }
+  }
+
+  let nextAge = current.age;
+  if (body.age !== undefined) {
+    const parsedAge = Number(body.age);
+    if (!Number.isFinite(parsedAge) || parsedAge < 18 || parsedAge > 120) {
+      res.status(400).json({ error: 'Age must be between 18 and 120.' });
+      return;
+    }
+    nextAge = Math.floor(parsedAge);
+  }
+
+  const rawAvatar = body.avatarUrl !== undefined ? body.avatarUrl : body.avatar_url;
+  const rawPublicId = body.cloudinaryPublicId !== undefined ? body.cloudinaryPublicId : body.cloudinary_public_id;
+  const rawPrivate = body.isPrivate !== undefined ? body.isPrivate : body.is_private;
+  const rawFindFriends = body.findFriendsEnabled !== undefined ? body.findFriendsEnabled : body.find_friends_enabled;
+  const rawUseLocation = body.useMyLocation !== undefined ? body.useMyLocation : body.use_my_location;
+
   const updated = upsertProfile({
     id: me,
     username: nextUsername,
-    display_name: req.body?.displayName !== undefined ? String(req.body.displayName).trim().slice(0, 80) : current.display_name,
-    bio: req.body?.bio !== undefined ? String(req.body.bio).trim().slice(0, 300) : current.bio,
-    country: req.body?.country !== undefined ? String(req.body.country).trim().slice(0, 64) : current.country,
-    gender: req.body?.gender !== undefined ? String(req.body.gender).trim().slice(0, 32) : current.gender,
-    avatar_url: req.body?.avatarUrl !== undefined ? (req.body.avatarUrl ? String(req.body.avatarUrl) : null) : current.avatar_url,
-    is_private: req.body?.isPrivate !== undefined ? Boolean(req.body.isPrivate) : Boolean(current.is_private),
+    display_name: nextDisplayName || current.display_name,
+    bio: nextBio,
+    country: body.country !== undefined ? String(body.country).trim().slice(0, 64) : current.country,
+    gender: body.gender !== undefined ? String(body.gender).trim().slice(0, 32) : current.gender,
+    avatar_url: rawAvatar !== undefined ? (rawAvatar ? String(rawAvatar) : null) : current.avatar_url,
+    cloudinary_public_id:
+      rawPublicId !== undefined ? (rawPublicId ? String(rawPublicId) : null) : current.cloudinary_public_id,
+    phone_number: nextPhone,
+    phone_hash: nextPhoneHash,
+    age: nextAge,
+    is_private: rawPrivate !== undefined ? Boolean(rawPrivate) : Boolean(current.is_private),
     find_friends_enabled:
-      req.body?.findFriendsEnabled !== undefined ? Boolean(req.body.findFriendsEnabled) : Boolean(current.find_friends_enabled),
-    use_my_location: req.body?.useMyLocation !== undefined ? Boolean(req.body.useMyLocation) : Boolean(current.use_my_location),
-    city: req.body?.city !== undefined ? String(req.body.city).trim().slice(0, 64) : current.city,
-    bubble_style: req.body?.bubbleStyle ? String(req.body.bubbleStyle) : current.bubble_style
+      rawFindFriends !== undefined ? Boolean(rawFindFriends) : Boolean(current.find_friends_enabled),
+    use_my_location: rawUseLocation !== undefined ? Boolean(rawUseLocation) : Boolean(current.use_my_location),
+    city: body.city !== undefined ? String(body.city).trim().slice(0, 64) : current.city,
+    bubble_style: rawBubbleStyle ? String(rawBubbleStyle) : current.bubble_style
   });
 
-  res.json({ ok: true, profile: updated });
+  const followersCount = Number(
+    (db.prepare('SELECT COUNT(*) as cnt FROM follows WHERE following_id = ?').get(me) as { cnt: number })?.cnt || 0
+  );
+  const followingCount = Number(
+    (db.prepare('SELECT COUNT(*) as cnt FROM follows WHERE follower_id = ?').get(me) as { cnt: number })?.cnt || 0
+  );
+  res.json({
+    ok: true,
+    profile: {
+      ...updated,
+      findFriendsEnabled: rawFindFriends !== undefined ? Boolean(rawFindFriends) : Boolean(current.find_friends_enabled),
+      useMyLocation: rawUseLocation !== undefined ? Boolean(rawUseLocation) : Boolean(current.use_my_location),
+      city: body.city !== undefined ? String(body.city).trim().slice(0, 64) : current.city,
+      followersCount,
+      followingCount
+    },
+    selfMeta: {
+      email: req.authUser!.email,
+      phoneNumber: nextPhone || null,
+      age: nextAge ? Number(nextAge) : null,
+      cloudinaryPublicId:
+        rawPublicId !== undefined ? (rawPublicId ? String(rawPublicId) : null) : current.cloudinary_public_id,
+      needsProfileCompletion: !nextPhone || !nextAge || Number(nextAge) < 18
+    }
+  });
 });
 
 socialChatRouter.post('/presence/heartbeat', requireAuth, (req: AuthedRequest, res) => {
@@ -222,6 +330,56 @@ socialChatRouter.get('/users/:id', requireAuth, (req: AuthedRequest, res) => {
     ok: true,
     profile: { ...profile, followersCount, followingCount, isFollowing, followsYou, isMutual: isFollowing && followsYou, requestPending, blockedByMe }
   });
+});
+
+socialChatRouter.get('/users/:id/followers', requireAuth, (req: AuthedRequest, res) => {
+  const me = req.authUser!.id;
+  const targetId = String(req.params.id);
+  const target = getProfileById(targetId);
+  if (!target) {
+    res.status(404).json({ error: 'User not found' });
+    return;
+  }
+  const isFollowing = Boolean(
+    db.prepare('SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?').get(me, targetId)
+  );
+  if (target.is_private && me !== targetId && !isFollowing) {
+    res.json({ ok: true, isPrivateHidden: true, users: [] });
+    return;
+  }
+  const rows = db
+    .prepare(
+      `SELECT p.* FROM follows f JOIN profiles p ON p.id = f.follower_id
+       WHERE f.following_id = ? ORDER BY f.created_at DESC LIMIT 200`
+    )
+    .all(targetId) as unknown as DbProfileRow[];
+  const users = rows.map((r) => formatProfile(r)!).filter(Boolean);
+  res.json({ ok: true, isPrivateHidden: false, users });
+});
+
+socialChatRouter.get('/users/:id/following', requireAuth, (req: AuthedRequest, res) => {
+  const me = req.authUser!.id;
+  const targetId = String(req.params.id);
+  const target = getProfileById(targetId);
+  if (!target) {
+    res.status(404).json({ error: 'User not found' });
+    return;
+  }
+  const isFollowing = Boolean(
+    db.prepare('SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?').get(me, targetId)
+  );
+  if (target.is_private && me !== targetId && !isFollowing) {
+    res.json({ ok: true, isPrivateHidden: true, users: [] });
+    return;
+  }
+  const rows = db
+    .prepare(
+      `SELECT p.* FROM follows f JOIN profiles p ON p.id = f.following_id
+       WHERE f.follower_id = ? ORDER BY f.created_at DESC LIMIT 200`
+    )
+    .all(targetId) as unknown as DbProfileRow[];
+  const users = rows.map((r) => formatProfile(r)!).filter(Boolean);
+  res.json({ ok: true, isPrivateHidden: false, users });
 });
 
 socialChatRouter.post('/users/:id/follow', requireAuth, (req: AuthedRequest, res) => {

@@ -6,14 +6,19 @@ import com.example.R
 
 /**
  * Resolves the hosted API base URL for the native Android app.
- * Native builds must never point at localhost — default is the hosted Render backend.
+ * Native builds must never point at localhost or emulator loopbacks — default is the live Render backend.
  */
 object ApiConfig {
-    const val DEFAULT_RENDER_API_BASE_URL = "https://live-connect-qh01.onrender.com"
+    const val DEFAULT_RENDER_API_BASE_URL = "https://liveconnect-android.onrender.com"
     const val HEALTH_PATH = "/api/health"
 
-    private fun isUsableRemoteUrl(url: String): Boolean =
-        url.isNotEmpty() && !url.contains("localhost") && !url.contains("127.0.0.1")
+    private fun isUsableRemoteUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.startsWith("https://") &&
+            !lower.contains("localhost") &&
+            !lower.contains("127.0.0.1") &&
+            !lower.contains("10.0.2.2")
+    }
 
     fun baseUrl(context: Context): String {
         val fromBuildConfig = BuildConfig.VITE_API_BASE_URL.trim().trimEnd('/')

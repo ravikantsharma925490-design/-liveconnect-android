@@ -7,6 +7,7 @@ import {
 } from '@simplewebauthn/server';
 import {
   db,
+  deleteAccountCompletely,
   findMatchedBannedWords,
   generateId,
   getProfileById,
@@ -552,8 +553,15 @@ featuresRouter.get('/security/state', requireAuth, (req: AuthedRequest, res) => 
     .prepare('SELECT id, name, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY created_at DESC')
     .all(me);
   const alerts = db
-    .prepare('SELECT * FROM security_alerts WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
-    .all(me);
+    .prepare('SELECT * FROM security_alerts WHERE user_id = ? ORDER BY created_at DESC LIMIT 30')
+    .all(me) as Array<{ id: string; read_at?: string | null }>;
+  const unreadAlertsCount = Number(
+    (
+      db
+        .prepare('SELECT COUNT(*) as cnt FROM security_alerts WHERE user_id = ? AND read_at IS NULL')
+        .get(me) as { cnt: number }
+    )?.cnt || 0
+  );
   const unusedBackupCodes = Number(
     (
       db
@@ -567,10 +575,154 @@ featuresRouter.get('/security/state', requireAuth, (req: AuthedRequest, res) => 
     twoStepEnabled: Boolean(sec?.two_step_enabled),
     twoStepMethod: sec?.two_step_method || null,
     unusedBackupCodes,
+    backupCodesCount: unusedBackupCodes,
+    unreadAlertsCount,
     passkeys,
     alerts,
     hasPassword: Boolean(req.authUser!.password_hash)
   });
+});
+
+featuresRouter.post('/security/alerts/:id/read', requireAuth, (req: AuthedRequest, res) => {
+  const me = req.authUser!.id;
+  const id = String(req.params.id);
+  db.prepare('UPDATE security_alerts SET read_at = ? WHERE id = ? AND user_id = ? AND read_at IS NULL').run(
+    nowIso(),
+    id,
+    me
+  );
+  res.json({ ok: true });
+});
+
+featuresRouter.post('/security/alerts/read-all', requireAuth, (req: AuthedRequest, res) => {
+  const me = req.authUser!.id;
+  db.prepare('UPDATE security_alerts SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(nowIso(), me);
+  res.json({ ok: true });
+});
+
+featuresRouter.post('/security/two-step/email-enable', requireAuth, (req: AuthedRequest, res) => {
+  const me = req.authUser!.id;
+  const now = nowIso();
+  db.prepare(
+    `INSERT OR REPLACE INTO user_security (user_id, two_step_enabled, two_step_method, totp_secret_enc, updated_at)
+     VALUES (?, 1, 'email', NULL, ?)`
+  ).run(me, now);
+  db.prepare(
+    `INSERT INTO security_alerts (id, user_id, type, title, detail, created_at) VALUES (?, ?, 'two_step_enabled', '2-Step Verification Enabled', 'Email / Google verification protection turned on.', ?)`
+  ).run(generateId(), me, now);
+  res.json({ ok: true, twoStepEnabled: true, twoStepMethod: 'email' });
+});
+
+featuresRouter.get('/moderation/banned-words', (_req, res) => {
+  const rows = db
+    .prepare("SELECT word_lower, match_mode FROM banned_words WHERE action = 'block'")
+    .all() as Array<{ word_lower: string; match_mode: string }>;
+  res.json({ ok: true, words: rows });
+});
+
+featuresRouter.patch('/account/private-details', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const me = user.id;
+  const now = nowIso();
+  const nextEmailRaw = req.body?.email;
+  const nextPhoneRaw = req.body?.phoneNumber;
+  const nextAgeRaw = req.body?.age;
+
+  let changed: string[] = [];
+
+  if (nextEmailRaw !== undefined) {
+    const email = String(nextEmailRaw || '').trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    if (email !== user.email.toLowerCase()) {
+      const conflict = db
+        .prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ? LIMIT 1')
+        .get(email, me) as { id: string } | undefined;
+      if (conflict) {
+        res.status(409).json({ error: 'This email address is already in use by another account.' });
+        return;
+      }
+      db.prepare('UPDATE users SET email = ?, updated_at = ? WHERE id = ?').run(email, now, me);
+      db.prepare('UPDATE profiles SET email = ?, updated_at = ? WHERE id = ?').run(email, now, me);
+      changed.push('email');
+    }
+  }
+
+  if (nextPhoneRaw !== undefined) {
+    const cleanedPhone = String(nextPhoneRaw || '').replace(/\s+/g, '').trim();
+    const digits = cleanedPhone.replace(/\D/g, '');
+    if (digits.length < 7 || digits.length > 15) {
+      res.status(400).json({ error: 'Enter a valid phone number (7–15 digits).' });
+      return;
+    }
+    const secret = process.env.PHONE_HASH_SECRET || 'liveconnect-phone-salt-v1';
+    const phoneHash = crypto.createHmac('sha256', secret).update(cleanedPhone).digest('hex');
+    const conflict = db
+      .prepare('SELECT id FROM profiles WHERE (phone_number = ? OR phone_hash = ?) AND id != ? LIMIT 1')
+      .get(cleanedPhone, phoneHash, me) as { id: string } | undefined;
+    if (conflict) {
+      res.status(409).json({ error: 'This phone number is already associated with another account.' });
+      return;
+    }
+    db.prepare('UPDATE users SET phone = ?, updated_at = ? WHERE id = ?').run(cleanedPhone, now, me);
+    db.prepare('UPDATE profiles SET phone_number = ?, phone_hash = ?, updated_at = ? WHERE id = ?').run(
+      cleanedPhone,
+      phoneHash,
+      now,
+      me
+    );
+    changed.push('phone');
+  }
+
+  if (nextAgeRaw !== undefined) {
+    const age = Number(nextAgeRaw);
+    if (!Number.isFinite(age) || age < 18 || age > 120) {
+      res.status(400).json({ error: 'Age must be between 18 and 120.' });
+      return;
+    }
+    db.prepare('UPDATE profiles SET age = ?, updated_at = ? WHERE id = ?').run(Math.floor(age), now, me);
+    changed.push('age');
+  }
+
+  if (changed.length > 0 && (changed.includes('email') || changed.includes('phone'))) {
+    db.prepare(
+      `INSERT INTO security_alerts (id, user_id, type, title, detail, created_at) VALUES (?, ?, 'account_updated', 'Account Information Updated', ?, ?)`
+    ).run(generateId(), me, `Updated private account fields: ${changed.join(', ')}.`, now);
+  }
+
+  const prof = db.prepare('SELECT email, phone_number, age FROM profiles WHERE id = ?').get(me) as {
+    email?: string;
+    phone_number?: string;
+    age?: number;
+  };
+  res.json({
+    ok: true,
+    selfMeta: {
+      email: prof?.email || user.email,
+      phoneNumber: prof?.phone_number || null,
+      age: prof?.age ? Number(prof.age) : null
+    }
+  });
+});
+
+featuresRouter.post('/account/delete', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const confirmText = String(req.body?.confirmText || '').trim().toUpperCase();
+  const password = String(req.body?.password || '');
+
+  if (confirmText !== 'DELETE') {
+    res.status(400).json({ error: 'Type DELETE exactly to confirm permanent account removal.' });
+    return;
+  }
+  if (user.password_hash && password && !verifyPassword(password, user.password_hash)) {
+    res.status(401).json({ error: 'Incorrect current password.' });
+    return;
+  }
+
+  deleteAccountCompletely(user.id, false);
+  res.json({ ok: true, deleted: true });
 });
 
 featuresRouter.post('/security/step-up', requireAuth, (req: AuthedRequest, res) => {

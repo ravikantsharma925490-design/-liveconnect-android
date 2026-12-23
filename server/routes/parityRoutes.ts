@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   db,
+  findMatchedBannedWords,
   formatProfile,
   generateId,
   getProfileById,
@@ -56,11 +57,18 @@ parityRouter.post('/auth/onboarding/complete', requireAuth, (req: AuthedRequest,
   const country = String(req.body?.country || 'India').trim().slice(0, 64);
   const gender = String(req.body?.gender || 'Prefer not to say').trim().slice(0, 32);
   const avatarUrl = req.body?.avatarUrl ? String(req.body.avatarUrl).trim() : null;
+  const cloudinaryPublicId = req.body?.cloudinaryPublicId ? String(req.body.cloudinaryPublicId).trim() : undefined;
   const age = Number(req.body?.age || 0);
   const phoneNumber = String(req.body?.phoneNumber || '').replace(/\s+/g, '').trim();
 
-  if (!displayName || username.length < 3 || !Number.isFinite(age) || age < 18 || phoneNumber.length < 6) {
-    res.status(400).json({ error: 'Display name, @username, private phone, and age 18+ are required' });
+  if (!displayName || username.length < 3 || !Number.isFinite(age) || age < 18 || age > 120 || phoneNumber.length < 7) {
+    res.status(400).json({ error: 'Display name, @username, valid private phone (7-15 digits), and age 18+ are required' });
+    return;
+  }
+
+  const matched = findMatchedBannedWords(`${displayName} ${username} ${bio}`).filter((m) => m.action === 'block');
+  if (matched.length > 0) {
+    res.status(400).json({ error: 'Your profile contains restricted wording. Please update it before saving.' });
     return;
   }
 
@@ -101,6 +109,7 @@ parityRouter.post('/auth/onboarding/complete', requireAuth, (req: AuthedRequest,
     country,
     gender,
     avatar_url: avatarUrl,
+    ...(cloudinaryPublicId !== undefined ? { cloudinary_public_id: cloudinaryPublicId || null } : {}),
     phone_number: phoneNumber,
     phone_hash: phoneHash,
     age,

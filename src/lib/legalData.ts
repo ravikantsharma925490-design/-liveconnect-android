@@ -2,7 +2,7 @@ export const LEGAL_META = {
   appName: 'LiveConnect',
   supportEmail: 'support@liveconnect.app',
   lastUpdated: 'December 2026',
-  webBaseUrl: 'https://live-connect-qh01.onrender.com'
+  webBaseUrl: 'https://liveconnect-android.onrender.com'
 };
 
 export interface LegalSection {

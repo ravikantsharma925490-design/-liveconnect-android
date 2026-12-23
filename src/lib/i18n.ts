@@ -235,3 +235,14 @@ export function translateUi(code: string, key: string, fallback: string): string
   const base = code.split('-')[0];
   return TRANSLATIONS[code]?.[key] || TRANSLATIONS[base]?.[key] || TRANSLATIONS.en?.[key] || fallback;
 }
+
+export function useLanguage(overrideCode?: string) {
+  const code = overrideCode || getSavedLanguageCode();
+  const entry = getLanguageEntry(code);
+  return {
+    languageCode: entry.code,
+    language: entry,
+    t: (key: string, fallback: string) => translateUi(entry.code, key, fallback),
+    setLanguage: (nextCode: string) => applyDocumentLanguage(nextCode)
+  };
+}

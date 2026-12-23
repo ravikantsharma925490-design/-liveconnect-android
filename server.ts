@@ -14,13 +14,61 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://liveconnect-android.onrender.com',
+  'https://localhost',
+  'capacitor://localhost',
+  'http://localhost',
+  'http://localhost:3000',
+  'http://localhost:5173',
+  'https://ais-dev-eq3ujqvfdx46n2avm7qnxi-452046164672.asia-southeast1.run.app',
+  'https://ais-pre-eq3ujqvfdx46n2avm7qnxi-452046164672.asia-southeast1.run.app'
+];
+
+const extraEnvOrigins = [
+  ...(process.env.CORS_ALLOWED_ORIGINS || '').split(','),
+  process.env.APP_URL || ''
+]
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+const ALLOWED_ORIGINS = new Set<string>([...DEFAULT_ALLOWED_ORIGINS, ...extraEnvOrigins]);
+
+const corsOptions: cors.CorsOptions = {
+  origin: (origin, callback) => {
+    // Allow native Android OkHttp / CapacitorHttp / server-to-server requests with no Origin header
+    if (!origin) {
+      callback(null, true);
+      return;
+    }
+    const normalized = origin.trim().replace(/\/+$/, '');
+    if (ALLOWED_ORIGINS.has(normalized)) {
+      callback(null, true);
+      return;
+    }
+    callback(null, false);
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: [
+    'Content-Type',
+    'Authorization',
+    'x-firebase-token',
+    'X-Firebase-Id-Token',
+    'X-Admin-Pin-Token',
+    'X-Admin-Token',
+    'X-File-Name',
+    'X-Media-Category',
+    'X-Client-Platform',
+    'X-Requested-With',
+    'Accept',
+    'Origin'
+  ]
+};
+
 app.set('trust proxy', 1);
-app.use(
-  cors({
-    origin: true,
-    credentials: true
-  })
-);
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 app.use('/api/media/upload', express.json({ limit: '72mb' }));
 app.use('/api/media/upload', express.raw({ type: ['application/octet-stream', 'image/*', 'video/*', 'audio/*'], limit: '52mb' }));
 app.use(express.json({ limit: '15mb' }));

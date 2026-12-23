@@ -28,6 +28,7 @@ export interface Profile {
   is_private: boolean;
   is_online: boolean;
   bubble_style: string;
+  cloudinary_public_id?: string | null;
   last_seen: string;
   findFriendsEnabled?: boolean;
   useMyLocation?: boolean;
@@ -39,6 +40,15 @@ export interface Profile {
   isMutual?: boolean;
   requestPending?: boolean;
   blockedByMe?: boolean;
+  created_at?: string;
+}
+
+export interface SelfMeta {
+  email?: string;
+  phoneNumber: string | null;
+  age: number | null;
+  cloudinaryPublicId?: string | null;
+  needsProfileCompletion?: boolean;
 }
 
 export interface ChatSummary {

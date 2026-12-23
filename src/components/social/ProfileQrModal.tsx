@@ -64,7 +64,7 @@ export function ProfileQrModal({
     const origin =
       typeof window !== 'undefined' && window.location.origin.startsWith('http')
         ? window.location.origin
-        : 'https://live-connect-qh01.onrender.com';
+        : 'https://liveconnect-android.onrender.com';
     return `${origin}/?u=${encodeURIComponent(uname)}`;
   }, [myProfile?.username]);
 

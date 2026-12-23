@@ -4,7 +4,7 @@ import { signOut } from 'firebase/auth';
 import { apiRequest, getStoredToken, setAdminPinToken, setStoredToken } from './lib/api';
 import { firebaseAuth } from './lib/firebase';
 import { applyDocumentLanguage, getSavedLanguageCode } from './lib/i18n';
-import type { AdminRole, AuthUser, CallRecord, Profile } from './lib/types';
+import type { AdminRole, AuthUser, CallRecord, Profile, SelfMeta } from './lib/types';
 import {
   playNotificationSound,
   setMessageAlertsEnabledCache,
@@ -12,7 +12,8 @@ import {
   showBrowserNotification
 } from './lib/soundAlerts';
 import { AuthView } from './components/auth/AuthView';
-import { OnboardingModal } from './components/auth/OnboardingModal';
+import { OnboardingScreen } from './components/auth/OnboardingScreen';
+import { CompleteProfileModal } from './components/auth/CompleteProfileModal';
 import { AdminView } from './components/admin/AdminView';
 import { DeleteAccountPage, LegalDocumentPage } from './components/legal/LegalViews';
 import { BottomNav, MainTab, MobileHeader, SidebarNav } from './components/layout/AppShell';
@@ -60,6 +61,7 @@ export default function App() {
   const [booting, setBooting] = useState(true);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
+  const [selfMeta, setSelfMeta] = useState<SelfMeta | null>(null);
   const [needsOnboarding, setNeedsOnboarding] = useState(false);
   const [adminRole, setAdminRole] = useState<AdminRole>('none');
   const [unreadNotifications, setUnreadNotifications] = useState(0);
@@ -157,6 +159,12 @@ export default function App() {
       setAdminRole(res.adminRole || res.user?.admin_role || 'none');
       setUnreadNotifications(res.unreadNotifications || 0);
       setMaintenanceMode(Boolean(res.maintenanceMode));
+      apiRequest<{ profile?: Profile; selfMeta?: SelfMeta }>('/api/profiles/me')
+        .then((me) => {
+          if (me.profile) setProfile(me.profile);
+          if (me.selfMeta) setSelfMeta(me.selfMeta);
+        })
+        .catch(() => {});
     } catch {
       setStoredToken(null);
       setUser(null);
@@ -222,13 +230,19 @@ export default function App() {
     };
   }, [user?.id]);
 
-  const handleLogout = async () => {
+  const handleLogout = async (saveLoginInfo = true) => {
+    const emailToSave = user?.email || '';
     await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
     await signOut(firebaseAuth).catch(() => {});
     setStoredToken(null);
     setAdminPinToken(null);
+    try {
+      if (saveLoginInfo && emailToSave) localStorage.setItem('lc_saved_login_email', emailToSave);
+      else localStorage.removeItem('lc_saved_login_email');
+    } catch {}
     setUser(null);
     setProfile(null);
+    setSelfMeta(null);
     setNeedsOnboarding(false);
     setAdminRole('none');
     setActiveCall(null);
@@ -354,14 +368,18 @@ export default function App() {
 
   if (needsOnboarding) {
     return (
-      <OnboardingModal
+      <OnboardingScreen
         existingProfile={profile}
+        prefillName={profile?.display_name || user.email.split('@')[0]}
+        prefillEmail={user.email}
+        prefillAvatar={profile?.avatar_url}
         onCompleted={(payload) => {
           setUser(payload.user);
           setProfile(payload.profile);
+          if (payload.selfMeta) setSelfMeta(payload.selfMeta);
           setNeedsOnboarding(false);
         }}
-        onSignOut={handleLogout}
+        onSignOut={() => void handleLogout(false)}
       />
     );
   }
@@ -466,13 +484,25 @@ export default function App() {
             <ProfileTab
               user={user}
               profile={profile}
+              selfMeta={selfMeta}
               darkMode={darkMode}
               languageCode={languageCode}
               onToggleTheme={() => setDarkMode((prev) => !prev)}
+              onSetDarkMode={(next) => setDarkMode(next)}
               onOpenLanguage={() => setLangModalOpen(true)}
               onProfileUpdated={(p) => setProfile(p)}
+              onSelfMetaUpdated={(m) => setSelfMeta(m)}
               onNavigateRoute={navigateRoute}
-              onLogout={handleLogout}
+              onLogout={(save) => void handleLogout(save)}
+              onAccountDeleted={() => {
+                setStoredToken(null);
+                setAdminPinToken(null);
+                setUser(null);
+                setProfile(null);
+                setSelfMeta(null);
+                setNeedsOnboarding(false);
+                navigateRoute('/');
+              }}
               onNotify={showToast}
             />
           )}
@@ -485,6 +515,19 @@ export default function App() {
           badges={badges}
         />
       </div>
+
+      {/* Blocking safety modal if existing account lacks private phone or 18+ age */}
+      <CompleteProfileModal
+        open={Boolean(selfMeta?.needsProfileCompletion)}
+        initialPhone={selfMeta?.phoneNumber}
+        initialAge={selfMeta?.age}
+        onCompleted={(meta, updatedProfile) => {
+          setSelfMeta(meta);
+          if (updatedProfile) setProfile(updatedProfile);
+          showToast('Safety profile completed!', 'success');
+        }}
+        onSignOut={() => void handleLogout(false)}
+      />
 
       {/* Modals */}
       <LanguageModal

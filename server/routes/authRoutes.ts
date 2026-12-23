@@ -77,13 +77,14 @@ export function verifyTotp(secretBase32: string, code: string): boolean {
 
 authRouter.post('/check-username', (req, res) => {
   const raw = String(req.body?.username || '').trim();
+  const ignoreUserId = String(req.body?.ignoreUserId || '').trim();
   const cleaned = cleanUsername(raw);
   if (cleaned.length < 3) {
     res.json({ available: false, reason: 'Username must be at least 3 characters', suggestion: `user_${Math.floor(100 + Math.random() * 900)}` });
     return;
   }
   const existing = getProfileByUsername(cleaned);
-  if (!existing) {
+  if (!existing || (ignoreUserId && existing.id === ignoreUserId)) {
     res.json({ available: true, username: cleaned, suggestion: cleaned });
     return;
   }
