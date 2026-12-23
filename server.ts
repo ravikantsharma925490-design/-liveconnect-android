@@ -8,6 +8,9 @@ import { socialChatRouter } from './server/routes/socialChatRoutes';
 import { featuresRouter } from './server/routes/featuresRoutes';
 import { adminRouter } from './server/routes/adminRoutes';
 import { parityRouter } from './server/routes/parityRoutes';
+import { androidAuthCompatRouter } from './server/routes/androidAuthCompat';
+import { androidSocialChatCompatRouter } from './server/routes/androidSocialChatCompat';
+import { androidFamilyCompatRouter } from './server/routes/androidFamilyCompat';
 import { hydrateFromFirestoreIfEmpty } from './server/firestoreBridge';
 
 const app = express();
@@ -180,6 +183,9 @@ app.use('/api', socialChatRouter);
 app.use('/api', featuresRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api', parityRouter);
+app.use('/api', androidAuthCompatRouter);
+app.use('/api', androidSocialChatCompatRouter);
+app.use('/api', androidFamilyCompatRouter);
 
 async function startServer() {
   void hydrateFromFirestoreIfEmpty();
