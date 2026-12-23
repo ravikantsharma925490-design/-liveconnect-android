@@ -1,7 +1,15 @@
 import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
-import { signOut } from 'firebase/auth';
-import { apiRequest, getStoredToken, setAdminPinToken, setStoredToken } from './lib/api';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
+import {
+  ApiError,
+  apiRequest,
+  getCachedAuthSnapshot,
+  getStoredToken,
+  setAdminPinToken,
+  setCachedAuthSnapshot,
+  setStoredToken
+} from './lib/api';
 import { firebaseAuth } from './lib/firebase';
 import { applyDocumentLanguage, getSavedLanguageCode } from './lib/i18n';
 import type { AdminRole, AuthUser, CallRecord, Profile, SelfMeta } from './lib/types';
@@ -122,6 +130,7 @@ export default function App() {
     const onPop = () => setRoutePath(window.location.pathname);
     const onForceLogout = () => {
       setStoredToken(null);
+      setCachedAuthSnapshot(null);
       setAdminPinToken(null);
       setUser(null);
       setProfile(null);
@@ -138,12 +147,91 @@ export default function App() {
     };
   }, []);
 
-  const hydrateSession = async () => {
+  const waitForFirebaseUser = () =>
+    new Promise<typeof firebaseAuth.currentUser>((resolve) => {
+      if (firebaseAuth.currentUser) {
+        resolve(firebaseAuth.currentUser);
+        return;
+      }
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          unsub();
+          resolve(firebaseAuth.currentUser);
+        }
+      }, 2500);
+      const unsub = onAuthStateChanged(firebaseAuth, (fbUser) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          unsub();
+          resolve(fbUser);
+        }
+      });
+    });
+
+  const recoverViaFirebaseAuth = async (): Promise<boolean> => {
+    try {
+      const fbUser = await waitForFirebaseUser();
+      if (!fbUser || !fbUser.email) return false;
+      const synced = await apiRequest<{
+        token: string;
+        user: AuthUser;
+        profile: Profile | null;
+        needsOnboarding?: boolean;
+        adminRole?: AdminRole;
+      }>('/api/auth/firebase-sync', {
+        method: 'POST',
+        body: {
+          uid: fbUser.uid,
+          email: fbUser.email,
+          displayName: fbUser.displayName,
+          photoURL: fbUser.photoURL,
+          provider: fbUser.providerData?.[0]?.providerId === 'password' ? 'email' : 'google'
+        }
+      });
+      if (!synced?.token || !synced?.user) return false;
+      setStoredToken(synced.token);
+      setUser(synced.user);
+      setProfile(synced.profile);
+      setNeedsOnboarding(Boolean(synced.needsOnboarding));
+      setAdminRole(synced.adminRole || synced.user.admin_role || 'none');
+      setCachedAuthSnapshot({
+        user: synced.user,
+        profile: synced.profile,
+        adminRole: synced.adminRole || synced.user.admin_role || 'none',
+        needsOnboarding: Boolean(synced.needsOnboarding)
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const hydrateSession = async (retryCount = 0) => {
     const token = getStoredToken();
+    const cached = getCachedAuthSnapshot();
+
+    // Immediately restore cached session snapshot so Render cold starts/redeploys never kick users out
+    if (token && cached?.user) {
+      setUser((prev) => prev || cached.user);
+      setProfile((prev) => prev || cached.profile);
+      setNeedsOnboarding(Boolean(cached.needsOnboarding));
+      setAdminRole(cached.adminRole || cached.user.admin_role || 'none');
+      setBooting(false);
+    }
+
     if (!token) {
+      // Try seamless recovery from persistent Firebase Auth session if token was cleared
+      const recovered = await recoverViaFirebaseAuth();
+      if (!recovered && cached?.user) {
+        setCachedAuthSnapshot(null);
+      }
       setBooting(false);
       return;
     }
+
     try {
       const res = await apiRequest<{
         user: AuthUser;
@@ -153,22 +241,72 @@ export default function App() {
         unreadNotifications: number;
         maintenanceMode: boolean;
       }>('/api/auth/me');
+      const nextAdminRole = res.adminRole || res.user?.admin_role || 'none';
+      const nextNeedsOnboarding = Boolean(res.needsOnboarding);
       setUser(res.user);
       setProfile(res.profile);
-      setNeedsOnboarding(Boolean(res.needsOnboarding));
-      setAdminRole(res.adminRole || res.user?.admin_role || 'none');
+      setNeedsOnboarding(nextNeedsOnboarding);
+      setAdminRole(nextAdminRole);
       setUnreadNotifications(res.unreadNotifications || 0);
       setMaintenanceMode(Boolean(res.maintenanceMode));
+      setCachedAuthSnapshot({
+        user: res.user,
+        profile: res.profile,
+        adminRole: nextAdminRole,
+        needsOnboarding: nextNeedsOnboarding
+      });
       apiRequest<{ profile?: Profile; selfMeta?: SelfMeta }>('/api/profiles/me')
         .then((me) => {
-          if (me.profile) setProfile(me.profile);
+          if (me.profile) {
+            setProfile(me.profile);
+            setCachedAuthSnapshot({
+              user: res.user,
+              profile: me.profile,
+              adminRole: nextAdminRole,
+              needsOnboarding: nextNeedsOnboarding
+            });
+          }
           if (me.selfMeta) setSelfMeta(me.selfMeta);
         })
         .catch(() => {});
-    } catch {
-      setStoredToken(null);
-      setUser(null);
-      setProfile(null);
+    } catch (err) {
+      const apiErr = err instanceof ApiError ? err : null;
+      // Only log out when server explicitly enforces FORCE_LOGOUT
+      if (apiErr?.forceLogout || apiErr?.code === 'FORCE_LOGOUT') {
+        setStoredToken(null);
+        setCachedAuthSnapshot(null);
+        setUser(null);
+        setProfile(null);
+        setBooting(false);
+        return;
+      }
+
+      // Network error / Render deploy / 502 / 503 / 504 / timeout: NEVER log out! Keep session alive and retry.
+      if (!apiErr || apiErr.isNetworkError || apiErr.status === 0 || apiErr.status >= 500 || apiErr.status === 429) {
+        if (retryCount < 3) {
+          setTimeout(() => {
+            void hydrateSession(retryCount + 1);
+          }, (retryCount + 1) * 3000);
+        }
+        setBooting(false);
+        return;
+      }
+
+      // On non-forced 401 (e.g. token from an old wiped deploy), try silent Firebase session recovery first
+      if (apiErr.status === 401) {
+        const recovered = await recoverViaFirebaseAuth();
+        if (recovered) {
+          setBooting(false);
+          return;
+        }
+        // Keep cached user signed in only if offline/transient; otherwise leave token cleared only when unrecoverable
+        if (!cached?.user) {
+          setStoredToken(null);
+          setCachedAuthSnapshot(null);
+          setUser(null);
+          setProfile(null);
+        }
+      }
     } finally {
       setBooting(false);
     }
@@ -235,6 +373,7 @@ export default function App() {
     await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
     await signOut(firebaseAuth).catch(() => {});
     setStoredToken(null);
+    setCachedAuthSnapshot(null);
     setAdminPinToken(null);
     try {
       if (saveLoginInfo && emailToSave) localStorage.setItem('lc_saved_login_email', emailToSave);
@@ -319,6 +458,7 @@ export default function App() {
         onBack={() => navigateRoute('/')}
         onAccountDeleted={() => {
           setStoredToken(null);
+          setCachedAuthSnapshot(null);
           setUser(null);
           setProfile(null);
         }}
@@ -340,10 +480,18 @@ export default function App() {
         languageCode={languageCode}
         onChangeLanguage={changeLanguage}
         onAuthSuccess={(payload) => {
+          const nextRole = payload.user.admin_role || 'none';
+          const nextOnboard = Boolean(payload.needsOnboarding);
           setUser(payload.user);
           setProfile(payload.profile);
-          setNeedsOnboarding(Boolean(payload.needsOnboarding));
-          setAdminRole(payload.user.admin_role || 'none');
+          setNeedsOnboarding(nextOnboard);
+          setAdminRole(nextRole);
+          setCachedAuthSnapshot({
+            user: payload.user,
+            profile: payload.profile,
+            adminRole: nextRole,
+            needsOnboarding: nextOnboard
+          });
           if (routePath !== '/admin') navigateRoute('/');
         }}
         onNavigateRoute={(p) => navigateRoute(p)}
@@ -496,6 +644,7 @@ export default function App() {
               onLogout={(save) => void handleLogout(save)}
               onAccountDeleted={() => {
                 setStoredToken(null);
+                setCachedAuthSnapshot(null);
                 setAdminPinToken(null);
                 setUser(null);
                 setProfile(null);

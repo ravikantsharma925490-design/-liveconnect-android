@@ -1310,9 +1310,15 @@ function getProjectConfigFingerprint(): string {
   return cachedProjectConfigFingerprint;
 }
 
+const DEDICATED_SECRET_ENV_KEYS = [
+  'SESSION_SECRET',
+  'TWO_STEP_ENC_KEY',
+  'OTP_HMAC_SECRET',
+  'PHONE_HASH_SECRET',
+] as const;
+
 export function getDeterministicProjectSecret(domain = 'liveconnect-default-v1'): string {
-  const dedicatedKeys = ['SESSION_SECRET', 'TWO_STEP_ENC_KEY', 'OTP_HMAC_SECRET', 'PHONE_HASH_SECRET'];
-  for (const k of dedicatedKeys) {
+  for (const k of DEDICATED_SECRET_ENV_KEYS) {
     const val = readRawEnvOrDotEnv(k);
     if (val.length >= 16) {
       return crypto.createHmac('sha256', val).update(domain).digest('hex');
@@ -1327,8 +1333,7 @@ export function getDeterministicProjectSecret(domain = 'liveconnect-default-v1')
 export function getSessionSigningSecret(): string {
   if (cachedSessionSecret) return cachedSessionSecret;
 
-  const dedicatedKeys = ['SESSION_SECRET', 'TWO_STEP_ENC_KEY', 'OTP_HMAC_SECRET', 'PHONE_HASH_SECRET'];
-  for (const k of dedicatedKeys) {
+  for (const k of DEDICATED_SECRET_ENV_KEYS) {
     const val = readRawEnvOrDotEnv(k);
     if (val.length >= 16) {
       cachedSessionSecret = crypto
@@ -1342,6 +1347,54 @@ export function getSessionSigningSecret(): string {
   cachedSessionSecret = getDeterministicProjectSecret('liveconnect-session-signing-v1');
   return cachedSessionSecret;
 }
+
+let cachedSessionSecretCandidates: string[] | null = null;
+
+/**
+ * Returns primary signing secret first, followed by legacy/fallback candidate secrets
+ * so adding/rotating env vars or omitting firebase-applet-config.json on Render deploys
+ * never logs existing users out automatically.
+ */
+export function getSessionSigningSecretCandidates(): string[] {
+  if (cachedSessionSecretCandidates) return cachedSessionSecretCandidates;
+  const seen = new Set<string>();
+  const add = (secret: string) => {
+    if (secret && !seen.has(secret)) seen.add(secret);
+  };
+
+  add(getSessionSigningSecret());
+
+  for (const k of DEDICATED_SECRET_ENV_KEYS) {
+    const val = readRawEnvOrDotEnv(k);
+    if (val.length >= 16) {
+      add(
+        crypto
+          .createHmac('sha256', val)
+          .update('liveconnect-session-signing-v1')
+          .digest('hex')
+      );
+    }
+  }
+
+  const fingerprintCandidates = [
+    getProjectConfigFingerprint(),
+    'liveconnect-android',
+    'liveconnect-stable-default-project-key-v1',
+  ];
+  for (const fp of fingerprintCandidates) {
+    add(
+      crypto
+        .createHmac('sha256', `lc_proj_v1:${fp}`)
+        .update('liveconnect-session-signing-v1')
+        .digest('hex')
+    );
+  }
+
+  cachedSessionSecretCandidates = Array.from(seen);
+  return cachedSessionSecretCandidates;
+}
+
+export const DEFAULT_SESSION_TTL_DAYS = 3650; // 10 years — never auto-logout unless user logs out or admin forces logout
 
 export function hashSessionTokenKey(token: string): string {
   return crypto.createHash('sha256').update(`sess:${token}`).digest('hex');
@@ -1790,30 +1843,59 @@ export function restoreUserCredentialsFromSnapshotBlob(userId: string, blob?: st
   return changed;
 }
 
-export function verifySignedSessionToken(token: string): SignedSessionPayload | null {
+export interface VerifiedSessionResult {
+  payload: SignedSessionPayload;
+  usedFallbackSecret: boolean;
+  isExpired: boolean;
+}
+
+export function verifySignedSessionTokenDetailed(token: string): VerifiedSessionResult | null {
   try {
     if (!token || typeof token !== 'string' || !token.startsWith('lcs1.')) return null;
     const parts = token.split('.');
     if (parts.length !== 3) return null;
     const [, payloadB64, sig] = parts;
     if (!payloadB64 || !sig) return null;
-    const expectedSig = crypto
-      .createHmac('sha256', getSessionSigningSecret())
-      .update(`lcs1:${payloadB64}`)
-      .digest('base64url');
+
     const sigBuf = Buffer.from(sig, 'utf8');
-    const expBuf = Buffer.from(expectedSig, 'utf8');
-    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-      return null;
+    const candidates = getSessionSigningSecretCandidates();
+    let matchedIndex = -1;
+    for (let i = 0; i < candidates.length; i++) {
+      const expectedSig = crypto
+        .createHmac('sha256', candidates[i])
+        .update(`lcs1:${payloadB64}`)
+        .digest('base64url');
+      const expBuf = Buffer.from(expectedSig, 'utf8');
+      if (sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf)) {
+        matchedIndex = i;
+        break;
+      }
     }
+    if (matchedIndex < 0) return null;
+
     const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as SignedSessionPayload;
-    if (!parsed || parsed.v !== 1 || !parsed.uid || !parsed.exp || parsed.exp * 1000 <= Date.now()) {
+    if (!parsed || parsed.v !== 1 || !parsed.uid || !parsed.exp) {
       return null;
     }
-    return parsed;
+    const isExpired = parsed.exp * 1000 <= Date.now();
+    return {
+      payload: parsed,
+      usedFallbackSecret: matchedIndex > 0,
+      isExpired,
+    };
   } catch {
     return null;
   }
+}
+
+export function verifySignedSessionToken(
+  token: string,
+  options?: { allowExpired?: boolean }
+): SignedSessionPayload | null {
+  const res = verifySignedSessionTokenDetailed(token);
+  if (!res) return null;
+  if (res.isExpired && !options?.allowExpired) return null;
+  return res.payload;
 }
 
 export function isSessionTokenRevoked(
@@ -1888,7 +1970,7 @@ function recordRevokedTokenHash(token: string, userId: string, expiresAtIso?: st
 
 export function createSessionForUser(
   userId: string,
-  ttlDays = 30,
+  ttlDays = DEFAULT_SESSION_TTL_DAYS,
   tokenScope: 'full' | 'appeal_only' = 'full',
   deviceId?: string | null,
   meta?: SessionDeviceMeta
@@ -1999,15 +2081,15 @@ export function refreshSessionTokenForUserProfile(
 
   if (!currentToken || !currentToken.startsWith('lcs1.')) {
     if (options?.createIfMissing) {
-      return createSessionForUser(userId, 30, 'full', options.deviceId, options.meta).access_token;
+      return createSessionForUser(userId, DEFAULT_SESSION_TTL_DAYS, 'full', options.deviceId, options.meta).access_token;
     }
     return null;
   }
 
-  const parsed = verifySignedSessionToken(currentToken);
+  const parsed = verifySignedSessionToken(currentToken, { allowExpired: true });
   if (!parsed || parsed.uid !== userId) {
     if (options?.createIfMissing) {
-      return createSessionForUser(userId, 30, 'full', options.deviceId, options.meta).access_token;
+      return createSessionForUser(userId, DEFAULT_SESSION_TTL_DAYS, 'full', options.deviceId, options.meta).access_token;
     }
     return null;
   }
@@ -2022,13 +2104,14 @@ export function refreshSessionTokenForUserProfile(
     | DbProfileRow
     | undefined;
 
+  const renewedExp = Math.floor((Date.now() + DEFAULT_SESSION_TTL_DAYS * 24 * 60 * 60 * 1000) / 1000);
   const updatedPayload: SignedSessionPayload = {
     v: 1,
     tid: parsed.tid || crypto.randomBytes(12).toString('hex'),
     uid: userId,
     sc: parsed.sc || 'full',
     iat: parsed.iat,
-    exp: parsed.exp,
+    exp: Math.max(parsed.exp, renewedExp),
   };
 
   if (userRow?.email || parsed.em) updatedPayload.em = userRow?.email || parsed.em;
@@ -2327,7 +2410,7 @@ export function restoreFirebaseSessionRow(
   if (!userId) return { ok: false, revoked: false, token };
 
   if (!token) {
-    const fresh = createSessionForUser(userId, 30, 'full', deviceId, meta);
+    const fresh = createSessionForUser(userId, DEFAULT_SESSION_TTL_DAYS, 'full', deviceId, meta);
     return { ok: true, revoked: false, replaced: true, token: fresh.access_token };
   }
 
@@ -2338,16 +2421,22 @@ export function restoreFirebaseSessionRow(
     if (isSessionTokenRevoked(token, userId, fallbackIssuedAtMs, firebaseAuthTimeMs)) {
       return { ok: false, revoked: true, token };
     }
-    if (existing.user_id !== userId || new Date(existing.expires_at).getTime() <= Date.now()) {
-      const fresh = createSessionForUser(userId, 30, 'full', deviceId, meta);
+    if (existing.user_id !== userId) {
+      const fresh = createSessionForUser(userId, DEFAULT_SESSION_TTL_DAYS, 'full', deviceId, meta);
       return { ok: true, revoked: false, replaced: true, token: fresh.access_token };
+    }
+    if (new Date(existing.expires_at).getTime() <= Date.now() + 180 * 24 * 60 * 60 * 1000) {
+      const extendedIso = new Date(Date.now() + DEFAULT_SESSION_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
+      try {
+        db.prepare('UPDATE sessions SET expires_at = ? WHERE token = ?').run(extendedIso, token);
+      } catch {}
     }
     return { ok: true, revoked: false, replaced: false, token };
   }
 
   const now = new Date();
   const nowIso = now.toISOString();
-  const parsed = token.startsWith('lcs1.') ? verifySignedSessionToken(token) : null;
+  const parsed = token.startsWith('lcs1.') ? verifySignedSessionToken(token, { allowExpired: true }) : null;
   const tokIssuedMs = parsed?.iat ? parsed.iat * 1000 : fallbackIssuedAtMs;
 
   if (isSessionTokenRevoked(token, userId, tokIssuedMs, firebaseAuthTimeMs)) {
@@ -2380,7 +2469,7 @@ export function restoreFirebaseSessionRow(
 
   // Token was signed with an older ephemeral pre-deploy secret, expired >30d, legacy lc_, or previous UID:
   // Firebase Auth is actively verified and token is NOT revoked, so silently issue a fresh durable lcs1. token.
-  const fresh = createSessionForUser(userId, 30, 'full', deviceId, meta);
+  const fresh = createSessionForUser(userId, DEFAULT_SESSION_TTL_DAYS, 'full', deviceId, meta);
   return { ok: true, revoked: false, replaced: true, token: fresh.access_token };
 }
 
@@ -2405,9 +2494,13 @@ export function getUserBySessionToken(token: string, deviceMetaOverride?: Sessio
       }
     | undefined;
 
+  let needsRenewal = false;
+  let effectiveToken = token;
+
   if (!sess && token.startsWith('lcs1.')) {
-    const parsed = verifySignedSessionToken(token);
-    if (!parsed) return null;
+    const verified = verifySignedSessionTokenDetailed(token);
+    if (!verified) return null;
+    const parsed = verified.payload;
     if (isSessionTokenRevoked(token, parsed.uid, parsed.iat * 1000)) {
       return null;
     }
@@ -2417,7 +2510,14 @@ export function getUserBySessionToken(token: string, deviceMetaOverride?: Sessio
 
     const nowIso = new Date().toISOString();
     const createdIso = new Date(parsed.iat * 1000).toISOString();
-    const expiresIso = new Date(parsed.exp * 1000).toISOString();
+    const extendedExpMs = Math.max(
+      parsed.exp * 1000,
+      Date.now() + DEFAULT_SESSION_TTL_DAYS * 24 * 60 * 60 * 1000
+    );
+    const expiresIso = new Date(extendedExpMs).toISOString();
+    if (verified.usedFallbackSecret || verified.isExpired || parsed.exp * 1000 < Date.now() + 180 * 24 * 60 * 60 * 1000) {
+      needsRenewal = true;
+    }
     db.prepare(
       `INSERT OR IGNORE INTO sessions (token, user_id, expires_at, created_at, token_scope, device_id, device_name, platform, user_agent, ip, city, last_active_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -2444,14 +2544,25 @@ export function getUserBySessionToken(token: string, deviceMetaOverride?: Sessio
   }
 
   if (!sess) return null;
-  if (new Date(sess.expires_at).getTime() <= Date.now()) {
-    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
-    return null;
-  }
-  const issuedMs = sess.created_at ? Date.parse(sess.created_at) : verifySignedSessionToken(token)?.iat ? verifySignedSessionToken(token)!.iat * 1000 : undefined;
+  const issuedMs = sess.created_at
+    ? Date.parse(sess.created_at)
+    : verifySignedSessionToken(token, { allowExpired: true })?.iat
+      ? verifySignedSessionToken(token, { allowExpired: true })!.iat * 1000
+      : undefined;
   if (isSessionTokenRevoked(token, sess.user_id, issuedMs)) {
     db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
     return null;
+  }
+  // Never auto-logout due to expiration: silently slide expiry forward when token is not revoked
+  if (new Date(sess.expires_at).getTime() <= Date.now() + 180 * 24 * 60 * 60 * 1000) {
+    const extendedIso = new Date(Date.now() + DEFAULT_SESSION_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
+    try {
+      db.prepare('UPDATE sessions SET expires_at = ? WHERE token = ?').run(extendedIso, token);
+      sess.expires_at = extendedIso;
+    } catch {}
+    if (token.startsWith('lcs1.')) {
+      needsRenewal = true;
+    }
   }
   const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(sess.user_id) as unknown as
     | DbUserRow
@@ -2468,9 +2579,15 @@ export function getUserBySessionToken(token: string, deviceMetaOverride?: Sessio
       }
     }
   }
+  if (needsRenewal && token.startsWith('lcs1.')) {
+    const renewed = refreshSessionTokenForUserProfile(token, userRow.id, { meta: deviceMetaOverride });
+    if (renewed && renewed !== token) {
+      effectiveToken = renewed;
+    }
+  }
   return {
     session: {
-      access_token: sess.token,
+      access_token: effectiveToken,
       expires_at: sess.expires_at,
       created_at: sess.created_at || undefined,
       token_scope: (sess.token_scope || 'full') as 'full' | 'appeal_only',
@@ -2480,6 +2597,7 @@ export function getUserBySessionToken(token: string, deviceMetaOverride?: Sessio
       city: sess.city || null,
       last_active_at: sess.last_active_at || sess.created_at || undefined,
     },
+    renewedToken: effectiveToken !== token ? effectiveToken : null,
     userRow,
     user: formatAuthUser(userRow),
   };

@@ -37,7 +37,7 @@ export function extractBearerToken(req: Request): string {
   return '';
 }
 
-export function resolveSessionFromRequest(req: Request): { user: DbUserRow; token: string } | null {
+export function resolveSessionFromRequest(req: Request): { user: DbUserRow; token: string; renewedToken?: string | null } | null {
   const token = extractBearerToken(req);
   if (!token) return null;
   const result = getUserBySessionToken(token, {
@@ -45,8 +45,12 @@ export function resolveSessionFromRequest(req: Request): { user: DbUserRow; toke
     ip: req.ip || ''
   });
   if (!result || !result.userRow) return null;
-  updateSessionLastActive(token);
-  return { user: result.userRow, token };
+  updateSessionLastActive(result.session.access_token);
+  return {
+    user: result.userRow,
+    token: result.session.access_token,
+    renewedToken: result.renewedToken || null
+  };
 }
 
 export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
@@ -54,7 +58,7 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   if (!resolved) {
     const token = extractBearerToken(req);
     if (token) {
-      const parsed = verifySignedSessionToken(token);
+      const parsed = verifySignedSessionToken(token, { allowExpired: true });
       if (parsed?.uid) {
         const uRow = db
           .prepare('SELECT force_logout_after FROM users WHERE id = ? LIMIT 1')
@@ -75,15 +79,21 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
     res.status(401).json({ error: 'Authentication required' });
     return;
   }
+  if (resolved.renewedToken) {
+    res.setHeader('X-Session-Renewed', resolved.renewedToken);
+  }
   req.authUser = resolved.user;
   req.authToken = resolved.token;
   req.adminRole = resolveEffectiveAdminRole(resolved.user);
   next();
 }
 
-export function optionalAuth(req: AuthedRequest, _res: Response, next: NextFunction): void {
+export function optionalAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const resolved = resolveSessionFromRequest(req);
   if (resolved) {
+    if (resolved.renewedToken) {
+      res.setHeader('X-Session-Renewed', resolved.renewedToken);
+    }
     req.authUser = resolved.user;
     req.authToken = resolved.token;
     req.adminRole = resolveEffectiveAdminRole(resolved.user);
@@ -101,6 +111,9 @@ export function requireStaff(req: AuthedRequest, res: Response, next: NextFuncti
   if (role === 'none') {
     res.status(404).json({ error: 'Not found' });
     return;
+  }
+  if (resolved.renewedToken) {
+    res.setHeader('X-Session-Renewed', resolved.renewedToken);
   }
   req.authUser = resolved.user;
   req.authToken = resolved.token;

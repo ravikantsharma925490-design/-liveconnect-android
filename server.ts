@@ -66,7 +66,8 @@ const corsOptions: cors.CorsOptions = {
     'X-Requested-With',
     'Accept',
     'Origin'
-  ]
+  ],
+  exposedHeaders: ['X-Session-Renewed']
 };
 
 app.set('trust proxy', 1);

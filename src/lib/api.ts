@@ -1,8 +1,37 @@
 import { apiUrl } from './apiConfig';
 import { firebaseAuth } from './firebase';
+import type { AdminRole, AuthUser, Profile } from './types';
 
 const TOKEN_STORAGE_KEY = 'liveconnect_session_token';
 const ADMIN_PIN_STORAGE_KEY = 'liveconnect_admin_pin_token';
+const AUTH_SNAPSHOT_STORAGE_KEY = 'liveconnect_auth_snapshot_v1';
+
+export interface CachedAuthSnapshot {
+  user: AuthUser;
+  profile: Profile | null;
+  adminRole: AdminRole;
+  needsOnboarding: boolean;
+  savedAt: string;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  forceLogout: boolean;
+  isNetworkError: boolean;
+
+  constructor(
+    message: string,
+    opts: { status?: number; code?: string; forceLogout?: boolean; isNetworkError?: boolean } = {}
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = opts.status ?? 0;
+    this.code = opts.code;
+    this.forceLogout = Boolean(opts.forceLogout);
+    this.isNetworkError = Boolean(opts.isNetworkError);
+  }
+}
 
 export function getStoredToken(): string {
   try {
@@ -19,6 +48,32 @@ export function setStoredToken(token: string | null) {
     } else {
       localStorage.removeItem(TOKEN_STORAGE_KEY);
     }
+  } catch {}
+}
+
+export function getCachedAuthSnapshot(): CachedAuthSnapshot | null {
+  try {
+    const raw = localStorage.getItem(AUTH_SNAPSHOT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedAuthSnapshot;
+    if (!parsed?.user?.id) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function setCachedAuthSnapshot(snapshot: Omit<CachedAuthSnapshot, 'savedAt'> | null) {
+  try {
+    if (!snapshot) {
+      localStorage.removeItem(AUTH_SNAPSHOT_STORAGE_KEY);
+      return;
+    }
+    const payload: CachedAuthSnapshot = {
+      ...snapshot,
+      savedAt: new Date().toISOString()
+    };
+    localStorage.setItem(AUTH_SNAPSHOT_STORAGE_KEY, JSON.stringify(payload));
   } catch {}
 }
 
@@ -69,24 +124,49 @@ export async function apiRequest<T = Record<string, any>>(
     // Non-fatal if Firebase Auth token is unavailable
   }
 
-  const res = await fetch(apiUrl(path), {
-    method: options.method || 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined
-  });
+  let res: Response;
+  try {
+    res = await fetch(apiUrl(path), {
+      method: options.method || 'GET',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined
+    });
+  } catch (err) {
+    throw new ApiError(
+      err instanceof Error ? err.message : 'Network error. Please wait while server reconnects.',
+      { status: 0, isNetworkError: true }
+    );
+  }
 
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string; forceLogout?: boolean };
+  // Silently persist auto-renewed session tokens issued by the server across deploys/rotations
+  const renewedToken = res.headers.get('X-Session-Renewed');
+  if (renewedToken && renewedToken.startsWith('lcs1.')) {
+    setStoredToken(renewedToken);
+  }
+
+  const data = (await res.json().catch(() => ({}))) as T & {
+    error?: string;
+    code?: string;
+    forceLogout?: boolean;
+  };
   if (!res.ok && res.status !== 202) {
     if (data?.code === 'liveconnect_admin_pin_expired' && typeof window !== 'undefined') {
       setAdminPinToken(null);
       window.dispatchEvent(new CustomEvent('liveconnect_admin_pin_expired'));
     }
-    if ((data?.code === 'FORCE_LOGOUT' || data?.forceLogout) && typeof window !== 'undefined') {
+    const isForced = data?.code === 'FORCE_LOGOUT' || Boolean(data?.forceLogout);
+    if (isForced && typeof window !== 'undefined') {
       setStoredToken(null);
+      setCachedAuthSnapshot(null);
       setAdminPinToken(null);
       window.dispatchEvent(new CustomEvent('liveconnect_force_logout'));
     }
-    throw new Error(data?.error || `Request failed (${res.status})`);
+    throw new ApiError(data?.error || `Request failed (${res.status})`, {
+      status: res.status,
+      code: data?.code,
+      forceLogout: isForced,
+      isNetworkError: res.status >= 500 || res.status === 429 || res.status === 408
+    });
   }
   return data;
 }

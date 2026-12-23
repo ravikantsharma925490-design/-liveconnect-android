@@ -7,6 +7,7 @@ import {
 } from '@simplewebauthn/server';
 import {
   createSessionForUser,
+  DEFAULT_SESSION_TTL_DAYS,
   db,
   deleteAccountCompletely,
   deleteSessionToken,
@@ -272,7 +273,7 @@ authRouter.post('/signup/verify-otp', (req, res) => {
   db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?)').run(email);
   recordActivityEvent({ eventType: 'signup', userId });
 
-  const session = createSessionForUser(userId, 30, 'full', null, {
+  const session = createSessionForUser(userId, DEFAULT_SESSION_TTL_DAYS, 'full', null, {
     platform: 'web',
     userAgent: String(req.headers['user-agent'] || '')
   });
@@ -351,7 +352,7 @@ authRouter.post('/login', (req, res) => {
   );
   recordActivityEvent({ eventType: 'login', userId: userRow.id });
 
-  const session = createSessionForUser(userRow.id, 30, 'full', null, {
+  const session = createSessionForUser(userRow.id, DEFAULT_SESSION_TTL_DAYS, 'full', null, {
     platform: 'web',
     userAgent: String(req.headers['user-agent'] || '')
   });
@@ -438,7 +439,7 @@ authRouter.post('/firebase-sync', (req, res) => {
     }
   }
 
-  const session = createSessionForUser(existing.id, 30, 'full', null, {
+  const session = createSessionForUser(existing.id, DEFAULT_SESSION_TTL_DAYS, 'full', null, {
     platform: 'web',
     userAgent: String(req.headers['user-agent'] || '')
   });
@@ -714,7 +715,7 @@ authRouter.post('/passkey/verify', async (req, res) => {
     );
     recordActivityEvent({ eventType: 'login', userId: userRow.id });
 
-    const session = createSessionForUser(userRow.id, 30, 'full', null, {
+    const session = createSessionForUser(userRow.id, DEFAULT_SESSION_TTL_DAYS, 'full', null, {
       platform: 'web',
       userAgent: String(req.headers['user-agent'] || '')
     });
