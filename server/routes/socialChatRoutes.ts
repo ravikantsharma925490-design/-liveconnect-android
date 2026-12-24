@@ -7,6 +7,7 @@ import {
   generateId,
   getProfileById,
   getProfileByUsername,
+  refreshSessionTokenForUserProfile,
   updateProfileBubbleStyle,
   upsertProfile,
   type DbProfileRow
@@ -25,7 +26,9 @@ import {
   extractCallerFirebaseToken,
   mirrorBlock,
   mirrorFollow,
-  mirrorFollowRequest
+  mirrorFollowRequest,
+  mirrorUserAccountAndProfile,
+  restoreUserAndProfileFromFirestore
 } from '../firestoreBridge';
 
 export const socialChatRouter = Router();
@@ -53,9 +56,13 @@ function hashPhonePrivate(phone: string): string {
   return crypto.createHmac('sha256', secret).update(phone.replace(/\s+/g, '').trim()).digest('hex');
 }
 
-socialChatRouter.get('/profiles/me', requireAuth, (req: AuthedRequest, res) => {
+socialChatRouter.get('/profiles/me', requireAuth, async (req: AuthedRequest, res) => {
   const me = req.authUser!.id;
-  const row = db.prepare('SELECT * FROM profiles WHERE id = ?').get(me) as DbProfileRow | undefined;
+  let row = db.prepare('SELECT * FROM profiles WHERE id = ?').get(me) as DbProfileRow | undefined;
+  if (!row) {
+    await restoreUserAndProfileFromFirestore(me, extractCallerFirebaseToken(req));
+    row = db.prepare('SELECT * FROM profiles WHERE id = ?').get(me) as DbProfileRow | undefined;
+  }
   const followersCount = Number(
     (db.prepare('SELECT COUNT(*) as cnt FROM follows WHERE following_id = ?').get(me) as { cnt: number })?.cnt || 0
   );
@@ -193,6 +200,13 @@ socialChatRouter.patch('/profiles/me', requireAuth, (req: AuthedRequest, res) =>
     city: body.city !== undefined ? String(body.city).trim().slice(0, 64) : current.city,
     bubble_style: rawBubbleStyle ? String(rawBubbleStyle) : current.bubble_style
   });
+
+  const renewedTok = refreshSessionTokenForUserProfile(req.authToken, me);
+  if (renewedTok) {
+    res.setHeader('X-Refreshed-Session-Token', renewedTok);
+    res.setHeader('X-Session-Renewed', renewedTok);
+  }
+  void mirrorUserAccountAndProfile(me, extractCallerFirebaseToken(req));
 
   const followersCount = Number(
     (db.prepare('SELECT COUNT(*) as cnt FROM follows WHERE following_id = ?').get(me) as { cnt: number })?.cnt || 0

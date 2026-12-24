@@ -38,10 +38,14 @@ import type { AuthUser, Profile, SelfMeta } from '../../lib/types';
 import { getLanguageFlag, ToggleSwitch } from '../common/UiPrimitives';
 import type { SocialHandle } from '../settings/SecurityExtraPanels';
 import {
+  syncSecurityVaultWithServer,
+  type StepUpAction
+} from '../../lib/securityVault';
+import { StepUpConfirmModal } from './StepUpConfirmModal';
+import {
   AccountInfoSubView,
   AccountPasskeysSubView,
   AccountPasswordSubView,
-  LightDarkStepUpModal,
   SecurityAlertsSubView,
   SecurityBackupCodesSubView,
   SecurityDevicesSubView,
@@ -69,14 +73,14 @@ export type SettingsSubView =
 const TITLES: Record<SettingsSubView, string> = {
   menu: 'Settings & Privacy',
   account_menu: 'Account',
-  account_info: 'Account Information',
+  account_info: 'Account info',
   account_password: 'Password',
   account_passkeys: 'Passkeys',
   security_menu: 'Security',
-  security_alerts: 'Security Alerts',
-  security_devices: 'Active Devices',
-  security_two_step: '2-Step Verification',
-  security_backup_codes: 'Backup Codes',
+  security_alerts: 'Security alerts',
+  security_devices: 'Login activity',
+  security_two_step: 'Two-step verification',
+  security_backup_codes: 'Backup codes',
   account_privacy: 'Account Privacy',
   appearance: 'Appearance & Theme',
   delete_account: 'Delete Account',
@@ -182,21 +186,34 @@ export function SettingsPrivacyPanel({
   const [secState, setSecState] = useState<SecurityStateData>({
     twoStepEnabled: false,
     twoStepMethod: null,
+    hasTotpSecret: false,
     unusedBackupCodes: 0,
+    hasRevealableCodes: false,
     unreadAlertsCount: 0,
     passkeys: [],
     alerts: [],
-    hasPassword: true
+    hasPassword: false,
+    passwordUpdatedAt: null,
+    linkedProviders: [],
+    createdAt: null,
+    saveLoginInfo: true,
+    alertPrefs: {
+      newDeviceAlerts: true,
+      securityEmails: true,
+      suspiciousLoginAlerts: true
+    }
   });
   const [socialHandles, setSocialHandles] = useState<SocialHandle[]>([]);
   const [copiedUrl, setCopiedUrl] = useState('');
+  const [preVerifiedPasswordToken, setPreVerifiedPasswordToken] = useState<string | null>(null);
 
-  // Step-up re-auth modal state
+  // Step-up re-auth modal state (isolated Firebase Auth + Email OTP + Email Link fallback)
   const [stepUpState, setStepUpState] = useState<{
     open: boolean;
+    action: StepUpAction;
     title: string;
-    action: (() => Promise<void>) | null;
-  }>({ open: false, title: '', action: null });
+    run: ((stepUpToken: string) => Promise<void>) | null;
+  }>({ open: false, action: 'two_step_off', title: '', run: null });
 
   // Delete account state
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -204,26 +221,49 @@ export function SettingsPrivacyPanel({
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState('');
 
-  // Logout save-login checkbox
-  const [saveLoginInfo, setSaveLoginInfo] = useState(true);
+  // Save login info persisted per user
+  const [saveLoginInfo, setSaveLoginInfo] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('liveconnect_save_login_info');
+      return saved === null ? true : saved !== 'false';
+    } catch {
+      return true;
+    }
+  });
 
   // PWA install prompt support
   const [pwaPrompt, setPwaPrompt] = useState<any>(null);
   const [isInstalledPwa, setIsInstalledPwa] = useState(false);
 
   const loadSecurity = () => {
-    apiRequest<any>('/api/security/state')
+    syncSecurityVaultWithServer()
       .then((res) => {
         const unread = Number(res.unreadAlertsCount ?? (res.alerts || []).filter((a: any) => !a.read_at).length);
+        const savePref = res.saveLoginInfo !== false;
         setSecState({
           twoStepEnabled: Boolean(res.twoStepEnabled),
           twoStepMethod: res.twoStepMethod || null,
-          unusedBackupCodes: Number(res.unusedBackupCodes ?? res.backupCodesCount ?? 0),
+          hasTotpSecret: Boolean(res.hasTotpSecret),
+          unusedBackupCodes: Number(res.unusedBackupCodes ?? 0),
+          hasRevealableCodes: Boolean(res.hasRevealableCodes),
           unreadAlertsCount: unread,
           passkeys: res.passkeys || [],
           alerts: res.alerts || [],
-          hasPassword: res.hasPassword !== false
+          hasPassword: Boolean(res.hasPassword),
+          passwordUpdatedAt: res.passwordUpdatedAt || null,
+          linkedProviders: res.linkedProviders || [],
+          createdAt: res.createdAt || null,
+          saveLoginInfo: savePref,
+          alertPrefs: res.alertPrefs || {
+            newDeviceAlerts: true,
+            securityEmails: true,
+            suspiciousLoginAlerts: true
+          }
         });
+        setSaveLoginInfo(savePref);
+        try {
+          localStorage.setItem('liveconnect_save_login_info', String(savePref));
+        } catch {}
         onUnreadAlertsChange?.(unread);
       })
       .catch(() => {});
@@ -255,16 +295,8 @@ export function SettingsPrivacyPanel({
     }
     if (subView === 'menu') {
       onClose();
-    } else if (subView === 'account_info' || subView === 'account_password' || subView === 'account_passkeys') {
-      setSubView('account_menu');
-    } else if (
-      subView === 'security_alerts' ||
-      subView === 'security_devices' ||
-      subView === 'security_two_step' ||
-      subView === 'security_backup_codes'
-    ) {
-      setSubView('security_menu');
     } else {
+      if (subView === 'account_password') setPreVerifiedPasswordToken(null);
       setSubView('menu');
     }
   };
@@ -289,8 +321,41 @@ export function SettingsPrivacyPanel({
     };
   });
 
-  const requestStepUp = (title: string, action: () => Promise<void>) => {
-    setStepUpState({ open: true, title, action });
+  const requestStepUp = (
+    action: StepUpAction,
+    title: string,
+    run: (stepUpToken: string) => Promise<void>
+  ) => {
+    setStepUpState({ open: true, action, title, run });
+  };
+
+  const handleOpenPasswordRow = () => {
+    if (!secState.hasPassword) {
+      requestStepUp('set_password', 'Set Account Password', async (stepUpToken) => {
+        setPreVerifiedPasswordToken(stepUpToken);
+        setSubView('account_password');
+      });
+    } else {
+      setPreVerifiedPasswordToken(null);
+      setSubView('account_password');
+    }
+  };
+
+  const handleToggleSaveLoginInfo = async (next: boolean) => {
+    setSaveLoginInfo(next);
+    try {
+      localStorage.setItem('liveconnect_save_login_info', String(next));
+    } catch {}
+    try {
+      await apiRequest('/api/security/preferences', {
+        method: 'PATCH',
+        body: { saveLoginInfo: next }
+      });
+      setSecState((prev) => ({ ...prev, saveLoginInfo: next }));
+      onNotify?.(next ? 'Login info will be saved on this device' : 'Login info will not be saved', 'success');
+    } catch {
+      onNotify?.('Unable to update save login preference', 'error');
+    }
   };
 
   const togglePrivacy = async (patch: Record<string, unknown>, label: string) => {
@@ -386,29 +451,142 @@ export function SettingsPrivacyPanel({
           {/* ========= MAIN MENU (EXACT 6 CARD GROUPS) ========= */}
           {subView === 'menu' && (
             <>
-              {/* Group 1: Top — Account & Security */}
-              <div className="divide-y divide-neutral-100 overflow-hidden rounded-3xl border border-neutral-200 bg-white shadow-sm dark:divide-neutral-800 dark:border-neutral-800 dark:bg-neutral-900">
-                <MenuRow
-                  icon={<UserCog size={17} />}
-                  iconBg="bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400"
-                  title="Account"
-                  subtitle="Account information, password, passkey"
-                  onClick={() => setSubView('account_menu')}
-                />
-                <MenuRow
-                  icon={<ShieldAlert size={17} />}
-                  iconBg="bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400"
-                  title="Security"
-                  subtitle="Security alerts, devices, 2-step, backup codes"
-                  right={
-                    secState.unreadAlertsCount > 0 ? (
-                      <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-blue-600 px-1.5 text-[10px] font-bold text-white">
-                        {secState.unreadAlertsCount}
+              {/* Group 1: Top — Account & Security (Exact 3 Account + 5 Security rows) */}
+              <div className="space-y-3">
+                <div className="px-2 text-[11px] font-bold uppercase tracking-wider text-neutral-400">
+                  Account &amp; Security
+                </div>
+
+                {/* Sub-group 1: Account (3 clickable rows) */}
+                <div className="overflow-hidden rounded-3xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-neutral-900">
+                  <div className="border-b border-neutral-100 px-4 py-2 text-[10px] font-bold uppercase tracking-wider text-neutral-400 dark:border-neutral-800">
+                    Account
+                  </div>
+                  <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                    <MenuRow
+                      icon={<UserCog size={17} />}
+                      iconBg="bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400"
+                      title="Account info"
+                      subtitle={selfMeta?.email || user?.email || 'UID, handle, email & phone'}
+                      onClick={() => setSubView('account_info')}
+                    />
+                    <MenuRow
+                      icon={<Lock size={17} />}
+                      iconBg="bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400"
+                      title="Password"
+                      subtitle={secState.hasPassword ? 'Update your account password' : 'Add email & password login'}
+                      right={
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                            secState.hasPassword
+                              ? 'bg-neutral-100 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-200'
+                              : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                          }`}
+                        >
+                          {secState.hasPassword ? 'Change password' : 'Set password'}
+                        </span>
+                      }
+                      onClick={handleOpenPasswordRow}
+                    />
+                    <MenuRow
+                      icon={<Fingerprint size={17} />}
+                      iconBg="bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400"
+                      title="Passkeys"
+                      subtitle="Biometric & hardware security keys"
+                      right={
+                        <span className="rounded-full bg-neutral-100 px-2.5 py-0.5 text-[10px] font-bold text-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
+                          {secState.passkeys.length}
+                        </span>
+                      }
+                      onClick={() => setSubView('account_passkeys')}
+                    />
+                  </div>
+                </div>
+
+                {/* Sub-group 2: Security (5 rows including inline Save login info toggle) */}
+                <div className="overflow-hidden rounded-3xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-neutral-900">
+                  <div className="border-b border-neutral-100 px-4 py-2 text-[10px] font-bold uppercase tracking-wider text-neutral-400 dark:border-neutral-800">
+                    Security
+                  </div>
+                  <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                    <MenuRow
+                      icon={<ShieldAlert size={17} />}
+                      iconBg="bg-amber-50 text-amber-600 dark:bg-amber-950/60 dark:text-amber-400"
+                      title="Security alerts"
+                      subtitle="Sign-in notices & alert preferences"
+                      right={
+                        secState.unreadAlertsCount > 0 ? (
+                          <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-blue-600 px-1.5 text-[10px] font-bold text-white">
+                            {secState.unreadAlertsCount}
+                          </span>
+                        ) : null
+                      }
+                      onClick={() => setSubView('security_alerts')}
+                    />
+                    <MenuRow
+                      icon={<Shield size={17} />}
+                      iconBg="bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400"
+                      title="Login activity / Active devices"
+                      subtitle="Manage active phones & browsers"
+                      onClick={() => setSubView('security_devices')}
+                    />
+                    <MenuRow
+                      icon={<KeyRound size={17} />}
+                      iconBg="bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400"
+                      title="Two-step verification"
+                      subtitle={
+                        secState.twoStepEnabled && secState.twoStepMethod
+                          ? `Active • ${secState.twoStepMethod.toUpperCase()}`
+                          : 'Extra layer for account protection'
+                      }
+                      right={
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                            secState.twoStepEnabled
+                              ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                              : 'bg-neutral-100 text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400'
+                          }`}
+                        >
+                          {secState.twoStepEnabled ? 'ON' : 'OFF'}
+                        </span>
+                      }
+                      onClick={() => setSubView('security_two_step')}
+                    />
+                    {/* Inline Save login info row */}
+                    <div className="flex w-full items-center justify-between gap-3 px-4 py-3.5">
+                      <span className="flex min-w-0 items-center gap-3">
+                        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-600 dark:bg-sky-950/60 dark:text-sky-400">
+                          <Mail size={17} />
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block truncate text-sm font-semibold text-neutral-900 dark:text-white">
+                            Save login info
+                          </span>
+                          <span className="block truncate text-[11px] text-neutral-500 dark:text-neutral-400">
+                            Remember your sign-in details on this device
+                          </span>
+                        </span>
                       </span>
-                    ) : null
-                  }
-                  onClick={() => setSubView('security_menu')}
-                />
+                      <ToggleSwitch
+                        checked={saveLoginInfo}
+                        onChange={(v) => void handleToggleSaveLoginInfo(v)}
+                        label="Save login info"
+                      />
+                    </div>
+                    <MenuRow
+                      icon={<Lock size={17} />}
+                      iconBg="bg-purple-50 text-purple-600 dark:bg-purple-950/60 dark:text-purple-400"
+                      title="Backup codes"
+                      subtitle="8 one-time emergency recovery codes"
+                      right={
+                        <span className="rounded-full bg-blue-50 px-2.5 py-0.5 text-[10px] font-bold text-blue-700 dark:bg-blue-950/60 dark:text-blue-300">
+                          {secState.unusedBackupCodes} left
+                        </span>
+                      }
+                      onClick={() => setSubView('security_backup_codes')}
+                    />
+                  </div>
+                </div>
               </div>
 
               {/* Group 2: PRIVACY & SAFETY */}
@@ -628,13 +806,28 @@ export function SettingsPrivacyPanel({
           )}
 
           {subView === 'account_info' && (
-            <AccountInfoSubView user={user} selfMeta={selfMeta} onMetaUpdated={onSelfMetaUpdated} onNotify={onNotify} />
+            <AccountInfoSubView
+              user={user}
+              profile={profile}
+              selfMeta={selfMeta}
+              createdAt={secState.createdAt}
+              linkedProviders={secState.linkedProviders}
+              onMetaUpdated={onSelfMetaUpdated}
+              onNotify={onNotify}
+            />
           )}
           {subView === 'account_password' && (
             <AccountPasswordSubView
               hasPassword={secState.hasPassword}
+              passwordUpdatedAt={secState.passwordUpdatedAt}
+              userEmail={selfMeta?.email || user?.email}
+              initialStepUpToken={preVerifiedPasswordToken}
               requestStepUp={requestStepUp}
-              onPasswordChanged={loadSecurity}
+              onPasswordChanged={() => {
+                setPreVerifiedPasswordToken(null);
+                loadSecurity();
+              }}
+              onNotify={onNotify}
             />
           )}
           {subView === 'account_passkeys' && (
@@ -642,6 +835,7 @@ export function SettingsPrivacyPanel({
               passkeys={secState.passkeys}
               requestStepUp={requestStepUp}
               onRefresh={loadSecurity}
+              onNotify={onNotify}
             />
           )}
 
@@ -651,7 +845,7 @@ export function SettingsPrivacyPanel({
               <MenuRow
                 icon={<ShieldAlert size={17} />}
                 iconBg="bg-amber-50 text-amber-600 dark:bg-amber-950/60 dark:text-amber-400"
-                title="Security Alerts"
+                title="Security alerts"
                 subtitle="Sign-in notices and account changes"
                 right={
                   secState.unreadAlertsCount > 0 ? (
@@ -665,21 +859,21 @@ export function SettingsPrivacyPanel({
               <MenuRow
                 icon={<Shield size={17} />}
                 iconBg="bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400"
-                title="Active Devices & Sessions"
+                title="Login activity / Active devices"
                 subtitle="Review and sign out other devices"
                 onClick={() => setSubView('security_devices')}
               />
               <MenuRow
                 icon={<KeyRound size={17} />}
                 iconBg="bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400"
-                title="2-Step Verification"
-                subtitle={secState.twoStepEnabled ? 'Enabled' : 'Not enabled'}
+                title="Two-step verification"
+                subtitle={secState.twoStepEnabled ? 'ON' : 'OFF'}
                 onClick={() => setSubView('security_two_step')}
               />
               <MenuRow
                 icon={<Lock size={17} />}
                 iconBg="bg-purple-50 text-purple-600 dark:bg-purple-950/60 dark:text-purple-400"
-                title="Backup Codes"
+                title="Backup codes"
                 subtitle={`${secState.unusedBackupCodes} / 8 unused recovery codes`}
                 onClick={() => setSubView('security_backup_codes')}
               />
@@ -687,13 +881,20 @@ export function SettingsPrivacyPanel({
           )}
 
           {subView === 'security_alerts' && (
-            <SecurityAlertsSubView alerts={secState.alerts} onRefresh={loadSecurity} />
+            <SecurityAlertsSubView
+              alerts={secState.alerts}
+              alertPrefs={secState.alertPrefs}
+              onRefresh={loadSecurity}
+              onNotify={onNotify}
+            />
           )}
           {subView === 'security_devices' && <SecurityDevicesSubView onNotify={onNotify} />}
           {subView === 'security_two_step' && (
             <SecurityTwoStepSubView
               twoStepEnabled={secState.twoStepEnabled}
               twoStepMethod={secState.twoStepMethod}
+              hasTotpSecret={secState.hasTotpSecret}
+              hasPassword={secState.hasPassword}
               requestStepUp={requestStepUp}
               onRefresh={loadSecurity}
               onNotify={onNotify}
@@ -702,6 +903,7 @@ export function SettingsPrivacyPanel({
           {subView === 'security_backup_codes' && (
             <SecurityBackupCodesSubView
               unusedCount={secState.unusedBackupCodes}
+              hasRevealableCodes={secState.hasRevealableCodes}
               requestStepUp={requestStepUp}
               onRefresh={loadSecurity}
               onNotify={onNotify}
@@ -975,16 +1177,18 @@ export function SettingsPrivacyPanel({
         </div>
       )}
 
-      {/* Step-Up Confirmation Modal */}
-      <LightDarkStepUpModal
+      {/* Step-Up Confirmation Modal (Isolated Google Re-Auth / Password / Email OTP / Link) */}
+      <StepUpConfirmModal
         open={stepUpState.open}
-        hasPassword={secState.hasPassword}
+        action={stepUpState.action}
         actionTitle={stepUpState.title}
-        onCancel={() => setStepUpState({ open: false, title: '', action: null })}
-        onVerified={() => {
-          const fn = stepUpState.action;
-          setStepUpState({ open: false, title: '', action: null });
-          if (fn) void fn();
+        hasPassword={secState.hasPassword}
+        userEmail={selfMeta?.email || user?.email}
+        onCancel={() => setStepUpState({ open: false, action: 'two_step_off', title: '', run: null })}
+        onVerified={(stepUpToken) => {
+          const fn = stepUpState.run;
+          setStepUpState({ open: false, action: 'two_step_off', title: '', run: null });
+          if (fn) void fn(stepUpToken);
         }}
       />
     </div>

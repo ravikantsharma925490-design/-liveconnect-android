@@ -15,11 +15,12 @@ import {
   Fingerprint,
   ExternalLink
 } from 'lucide-react';
-import { signInWithPopup } from 'firebase/auth';
+import { sendPasswordResetEmail, signInWithPopup } from 'firebase/auth';
 import { startAuthentication } from '@simplewebauthn/browser';
 import { apiRequest, setStoredToken } from '../../lib/api';
 import { firebaseAuth, googleProvider } from '../../lib/firebase';
 import { getLanguageEntry } from '../../lib/i18n';
+import { persistVaultDocsFromResponse, type CredentialsVaultDoc } from '../../lib/securityVault';
 import type { AuthUser, Profile } from '../../lib/types';
 import { TermsAgreementModal, LegalModal } from '../legal/LegalViews';
 import { LanguageModal } from '../common/LanguageModal';
@@ -53,14 +54,23 @@ export function AuthView({
   const [signupPassword, setSignupPassword] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [otpVerifyToken, setOtpVerifyToken] = useState('');
+  const [otpLinkModeToken, setOtpLinkModeToken] = useState('');
+  const [otpVerificationMode, setOtpVerificationMode] = useState<'otp' | 'verification_link'>('otp');
   const [otpVerificationLink, setOtpVerificationLink] = useState('');
   const [otpNotice, setOtpNotice] = useState('');
+  const [otpCooldown, setOtpCooldown] = useState(0);
+  const [serverVerificationMode, setServerVerificationMode] = useState<'otp' | 'verification_link'>('otp');
   const [totpCode, setTotpCode] = useState('');
+  const [twoStepMode, setTwoStepMode] = useState<'otp' | 'verification_link'>('otp');
+  const [twoStepLinkChallengeId, setTwoStepLinkChallengeId] = useState('');
+  const [twoStepCooldown, setTwoStepCooldown] = useState(0);
 
   // Reset password fields
   const [resetEmail, setResetEmail] = useState('');
   const [resetOtp, setResetOtp] = useState('');
   const [resetToken, setResetToken] = useState('');
+  const [resetMode, setResetMode] = useState<'otp' | 'verification_link'>('otp');
+  const [resetLinkModeToken, setResetLinkModeToken] = useState('');
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetConfirmPassword, setResetConfirmPassword] = useState('');
 
@@ -74,7 +84,23 @@ export function AuthView({
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
 
+  const refreshVerificationStatus = React.useCallback(async () => {
+    try {
+      const res = await apiRequest<{
+        mode: 'otp' | 'verification_link';
+        linkModeToken?: string;
+      }>('/api/auth/signup/verification-status');
+      if (res.mode === 'verification_link') {
+        setServerVerificationMode('verification_link');
+        if (res.linkModeToken) setOtpLinkModeToken(res.linkModeToken);
+      } else {
+        setServerVerificationMode('otp');
+      }
+    } catch {}
+  }, []);
+
   React.useEffect(() => {
+    void refreshVerificationStatus();
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
     const rt = params.get('reset_token') || '';
@@ -91,7 +117,43 @@ export function AuthView({
       setMode('otp');
       setOtpNotice('Verification link detected! Complete your signup verification below.');
     }
-  }, []);
+  }, [refreshVerificationStatus]);
+
+  React.useEffect(() => {
+    if (otpCooldown <= 0) return;
+    const t = window.setTimeout(() => setOtpCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [otpCooldown]);
+
+  React.useEffect(() => {
+    if (twoStepCooldown <= 0) return;
+    const t = window.setTimeout(() => setTwoStepCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [twoStepCooldown]);
+
+  // Auto-poll 2-Step Verification Link confirmation when daily OTP limit switched mode
+  React.useEffect(() => {
+    if (mode !== 'two_step' || twoStepMode !== 'verification_link' || !twoStepLinkChallengeId) return;
+    const interval = window.setInterval(async () => {
+      try {
+        const res = await apiRequest<{ ok: boolean; status: string }>(
+          `/api/auth/two-step/link-status?challengeId=${encodeURIComponent(twoStepLinkChallengeId)}`
+        );
+        if (res.status === 'verified') {
+          window.clearInterval(interval);
+          const loginRes = await apiRequest<any>('/api/auth/login', {
+            method: 'POST',
+            body: { identifier, password, linkChallengeId: twoStepLinkChallengeId }
+          });
+          if (loginRes.token) {
+            setStoredToken(loginRes.token);
+            onAuthSuccess({ token: loginRes.token, user: loginRes.user, profile: loginRes.profile });
+          }
+        }
+      } catch {}
+    }, 2500);
+    return () => window.clearInterval(interval);
+  }, [mode, twoStepMode, twoStepLinkChallengeId, identifier, password, onAuthSuccess]);
 
   const checkUsername = async (raw: string) => {
     const clean = raw.toLowerCase().replace(/[^a-z0-9_]/g, '');
@@ -124,6 +186,9 @@ export function AuthView({
       });
       if (res.requiresTwoStep) {
         setMode('two_step');
+        setTwoStepMode(res.mode === 'verification_link' ? 'verification_link' : 'otp');
+        setTwoStepLinkChallengeId(res.linkChallengeId || '');
+        if (res.mode !== 'verification_link') setTwoStepCooldown(60);
         setInfo(res.message || 'Enter your 6-digit 2-Step code.');
         return;
       }
@@ -131,6 +196,36 @@ export function AuthView({
       onAuthSuccess({ token: res.token, user: res.user, profile: res.profile });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign in failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resendTwoStepOtp = async () => {
+    if (twoStepCooldown > 0) return;
+    setError('');
+    setBusy(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        mode?: 'otp' | 'verification_link';
+        linkChallengeId?: string;
+        message?: string;
+      }>('/api/auth/two-step/resend-otp', {
+        method: 'POST',
+        body: { identifier }
+      });
+      if (res.mode === 'verification_link') {
+        setTwoStepMode('verification_link');
+        setTwoStepLinkChallengeId(res.linkChallengeId || '');
+        setInfo(res.message || 'Daily OTP limit reached — switched automatically to Verification Link.');
+      } else {
+        setTwoStepMode('otp');
+        setTwoStepCooldown(60);
+        setInfo(res.message || 'A new 6-digit verification code has been emailed to you.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to resend code.');
     } finally {
       setBusy(false);
     }
@@ -205,6 +300,7 @@ export function AuthView({
   };
 
   const requestSignupOtp = async () => {
+    if (otpCooldown > 0 && mode === 'otp') return;
     setError('');
     setOtpVerificationLink('');
     setOtpVerifyToken('');
@@ -212,12 +308,13 @@ export function AuthView({
     try {
       const res = await apiRequest<{
         ok: boolean;
-        expiresInMinutes: number;
-        delivery: string;
-        otpPreview?: string;
+        mode?: 'otp' | 'verification_link';
+        expiresInMinutes?: number;
+        delivery?: string;
+        linkModeToken?: string;
         verificationLink?: string;
         message?: string;
-      }>('/api/auth/signup/request-otp', {
+      }>('/api/auth/signup/send-otp', {
         method: 'POST',
         body: {
           email: signupEmail,
@@ -227,22 +324,27 @@ export function AuthView({
         }
       });
       setMode('otp');
-      if (res.delivery === 'verification_link' && res.verificationLink) {
-        setOtpVerificationLink(res.verificationLink);
-        try {
-          const parsed = new URL(res.verificationLink);
-          const tok = parsed.searchParams.get('signup_verify_token') || '';
-          if (tok) setOtpVerifyToken(tok);
-        } catch {}
+      if (res.mode === 'verification_link' || res.delivery === 'verification_link') {
+        setOtpVerificationMode('verification_link');
+        setServerVerificationMode('verification_link');
+        if (res.linkModeToken) setOtpLinkModeToken(res.linkModeToken);
+        if (res.verificationLink) {
+          setOtpVerificationLink(res.verificationLink);
+          try {
+            const parsed = new URL(res.verificationLink);
+            const tok = parsed.searchParams.get('signup_verify_token') || '';
+            if (tok) setOtpVerifyToken(tok);
+          } catch {}
+        }
         setOtpNotice(
           res.message ||
-            'Daily SMTP limit reached. Use the instant verification link below to complete registration.'
+            'Daily OTP email limit reached — switched automatically to Email Verification Link.'
         );
       } else {
+        setOtpVerificationMode('otp');
+        setOtpCooldown(60);
         setOtpNotice(
-          res.otpPreview
-            ? `6-digit verification code ready (expires in ${res.expiresInMinutes} min). Preview code: ${res.otpPreview}`
-            : `We sent a 6-digit verification code to ${signupEmail} (expires in ${res.expiresInMinutes} minutes).`
+          `We sent a 6-digit verification code to ${signupEmail} (expires in ${res.expiresInMinutes || 10} minutes).`
         );
       }
     } catch (err) {
@@ -257,12 +359,15 @@ export function AuthView({
     setError('');
     setBusy(true);
     try {
+      const usingLinkMode = otpVerificationMode === 'verification_link' && Boolean(otpLinkModeToken);
       const res = await apiRequest<any>('/api/auth/signup/verify-otp', {
         method: 'POST',
         body: {
           email: signupEmail,
-          otpCode: explicitToken ? '' : otpCode,
+          otpCode: explicitToken || usingLinkMode ? '' : otpCode,
           verifyToken: explicitToken || otpVerifyToken || undefined,
+          linkModeToken: usingLinkMode ? otpLinkModeToken : undefined,
+          verificationMode: usingLinkMode ? 'link' : 'otp',
           password: signupPassword,
           username: signupUsername,
           displayName: signupName || signupUsername,
@@ -288,27 +393,32 @@ export function AuthView({
     try {
       const targetEmail = (resetEmail || identifier).trim();
       const res = await apiRequest<{
+        ok: boolean;
+        mode?: 'otp' | 'verification_link';
         message: string;
         delivery?: string;
-        resetLink?: string;
-        otpPreview?: string;
+        linkModeToken?: string;
       }>('/api/auth/forgot-password', {
         method: 'POST',
         body: { email: targetEmail }
       });
       setResetEmail(targetEmail);
-      if (res.resetLink) {
+      if (res.mode === 'verification_link' || res.delivery === 'verification_link') {
+        setResetMode('verification_link');
+        setResetLinkModeToken(res.linkModeToken || '');
+        // Automatically trigger Firebase reset email as seamless fallback when daily SMTP OTP quota is reached
         try {
-          const parsed = new URL(res.resetLink);
-          const tok = parsed.searchParams.get('reset_token') || '';
-          if (tok) setResetToken(tok);
-        } catch {}
+          await sendPasswordResetEmail(firebaseAuth, targetEmail);
+          setInfo(
+            `Daily OTP limit reached — switched automatically to a Firebase Password Reset Link sent to ${targetEmail}.`
+          );
+        } catch {
+          setInfo(res.message || 'Daily OTP limit reached — use the Password Reset Link option below.');
+        }
+      } else {
+        setResetMode('otp');
+        setInfo(res.message);
       }
-      setInfo(
-        res.otpPreview
-          ? `${res.message} Preview reset code: ${res.otpPreview}`
-          : res.message
-      );
       setMode('reset');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Reset request failed');
@@ -331,18 +441,25 @@ export function AuthView({
     }
     setBusy(true);
     try {
-      const res = await apiRequest<{ ok: boolean; message: string }>('/api/auth/reset-password', {
+      const res = await apiRequest<{
+        ok: boolean;
+        message: string;
+        credentialsVault?: CredentialsVaultDoc | null;
+      }>('/api/auth/reset-password', {
         method: 'POST',
         body: {
           email: resetEmail.trim(),
           otpCode: resetOtp.trim() || undefined,
           token: resetToken.trim() || undefined,
+          linkModeToken: resetLinkModeToken.trim() || undefined,
           newPassword: resetNewPassword
         }
       });
+      await persistVaultDocsFromResponse(res);
       setInfo(res.message || 'Password updated! Sign in with your new password.');
       setResetOtp('');
       setResetToken('');
+      setResetLinkModeToken('');
       setResetNewPassword('');
       setResetConfirmPassword('');
       if (resetEmail) setIdentifier(resetEmail);
@@ -635,7 +752,11 @@ export function AuthView({
               disabled={busy}
               className="w-full rounded-xl bg-blue-600 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
             >
-              {busy ? 'Preparing OTP...' : 'Continue with 6-Digit Email OTP'}
+              {busy
+                ? 'Preparing verification...'
+                : serverVerificationMode === 'verification_link'
+                  ? 'Continue with Verification Link'
+                  : 'Continue with 6-Digit Email OTP'}
             </button>
           </form>
         )}
@@ -646,30 +767,39 @@ export function AuthView({
               <h2 className="text-base font-bold text-white">Verify your email</h2>
               <p className="mt-1 text-xs leading-relaxed text-slate-300">{otpNotice}</p>
             </div>
-            {otpVerificationLink && (
+            {(otpVerificationMode === 'verification_link' || Boolean(otpVerificationLink)) && (
               <div className="rounded-xl border border-blue-500/30 bg-blue-950/30 p-3 text-xs text-blue-200">
-                <p className="mb-2 font-semibold">Instant Verification Link Fallback:</p>
+                <p className="mb-2 font-semibold">Auto-switched to Verification Link mode:</p>
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={(e) => handleVerifyOtp(e as any, otpVerifyToken)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500"
+                  onClick={(e) => handleVerifyOtp(e as any, otpVerifyToken || undefined)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
                 >
                   <ExternalLink size={13} /> Verify &amp; Create Account Now
                 </button>
               </div>
             )}
-            {!otpVerificationLink && (
-              <div>
+            {otpVerificationMode === 'otp' && !otpVerificationLink && (
+              <div className="space-y-2">
                 <label className="text-xs font-semibold text-slate-300">6-Digit OTP Code</label>
                 <input
                   required={!otpVerifyToken}
                   maxLength={6}
+                  inputMode="numeric"
                   value={otpCode}
                   onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                   placeholder="123456"
                   className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-center font-mono text-xl tracking-[0.4em] text-white outline-none focus:border-blue-500"
                 />
+                <button
+                  type="button"
+                  disabled={busy || otpCooldown > 0}
+                  onClick={() => void requestSignupOtp()}
+                  className="text-[11px] font-semibold text-blue-400 hover:underline disabled:text-slate-500"
+                >
+                  {otpCooldown > 0 ? `Resend OTP in ${otpCooldown}s` : 'Resend 6-Digit OTP'}
+                </button>
               </div>
             )}
             <div className="flex gap-2">
@@ -680,7 +810,7 @@ export function AuthView({
               >
                 Back
               </button>
-              {!otpVerificationLink && (
+              {otpVerificationMode === 'otp' && !otpVerificationLink && (
                 <button
                   type="submit"
                   disabled={busy || (!otpVerifyToken && otpCode.length !== 6)}
@@ -699,17 +829,39 @@ export function AuthView({
               <KeyRound size={20} />
               <h2 className="text-base font-bold text-white">2-Step Verification</h2>
             </div>
+            {twoStepMode === 'verification_link' && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 p-3 text-xs text-amber-200">
+                Daily OTP limit reached — switched automatically to Email Verification Link mode. Enter an unused backup code below or approve via verification link.
+              </div>
+            )}
             <input
               required
               value={totpCode}
               onChange={(e) => setTotpCode(e.target.value)}
-              placeholder="6-digit code or XXXX-XXXX backup"
+              placeholder={twoStepMode === 'verification_link' ? 'XXXX-XXXX backup code' : '6-digit code or XXXX-XXXX backup'}
               className="w-full rounded-xl border border-slate-700 bg-slate-900 px-4 py-2.5 text-center font-mono text-base text-white outline-none focus:border-blue-500"
             />
+            <div className="flex items-center justify-between text-xs">
+              <button
+                type="button"
+                onClick={() => setMode('login')}
+                className="text-slate-400 hover:text-white"
+              >
+                Back to Sign In
+              </button>
+              <button
+                type="button"
+                disabled={busy || twoStepCooldown > 0}
+                onClick={() => void resendTwoStepOtp()}
+                className="font-semibold text-blue-400 hover:underline disabled:text-slate-500"
+              >
+                {twoStepCooldown > 0 ? `Resend in ${twoStepCooldown}s` : 'Resend OTP'}
+              </button>
+            </div>
             <button
               type="submit"
               disabled={busy}
-              className="w-full rounded-xl bg-blue-600 py-2.5 text-sm font-semibold text-white hover:bg-blue-500"
+              className="w-full rounded-xl bg-blue-600 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
             >
               Verify Code
             </button>
@@ -759,6 +911,26 @@ export function AuthView({
         {mode === 'reset' && (
           <form onSubmit={handleResetPassword} className="space-y-3">
             <h2 className="text-base font-bold text-white">Set New Password</h2>
+            {resetMode === 'verification_link' && !resetToken && (
+              <div className="space-y-2 rounded-xl border border-blue-500/30 bg-blue-950/30 p-3 text-xs text-blue-200">
+                <p>Daily OTP email limit reached — we switched automatically to Password Reset Link mode.</p>
+                <button
+                  type="button"
+                  disabled={busy || !resetEmail}
+                  onClick={async () => {
+                    try {
+                      await sendPasswordResetEmail(firebaseAuth, resetEmail.trim());
+                      setInfo(`Password reset link sent to ${resetEmail.trim()}. Check your inbox.`);
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Could not send reset link email.');
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                >
+                  <ExternalLink size={12} /> Resend Password Reset Link
+                </button>
+              </div>
+            )}
             <input
               required
               type="email"
@@ -767,10 +939,11 @@ export function AuthView({
               placeholder="Account email"
               className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 text-sm text-white outline-none focus:border-blue-500"
             />
-            {!resetToken && (
+            {!resetToken && resetMode !== 'verification_link' && (
               <input
                 required
                 maxLength={6}
+                inputMode="numeric"
                 value={resetOtp}
                 onChange={(e) => setResetOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
                 placeholder="6-digit reset code"

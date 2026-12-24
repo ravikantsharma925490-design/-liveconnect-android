@@ -11,6 +11,7 @@ import { parityRouter } from './server/routes/parityRoutes';
 import { androidAuthCompatRouter } from './server/routes/androidAuthCompat';
 import { androidSocialChatCompatRouter } from './server/routes/androidSocialChatCompat';
 import { androidFamilyCompatRouter } from './server/routes/androidFamilyCompat';
+import { securityVaultRouter } from './server/routes/securityVaultRoutes';
 import { hydrateFromFirestoreIfEmpty } from './server/firestoreBridge';
 
 const app = express();
@@ -67,7 +68,7 @@ const corsOptions: cors.CorsOptions = {
     'Accept',
     'Origin'
   ],
-  exposedHeaders: ['X-Session-Renewed']
+  exposedHeaders: ['X-Refreshed-Session-Token', 'X-Session-Renewed']
 };
 
 app.set('trust proxy', 1);
@@ -181,6 +182,7 @@ app.post('/api/messages/translate', async (req, res) => {
 // Mount complete LiveConnect REST API
 app.use('/api/auth', authRouter);
 app.use('/api', socialChatRouter);
+app.use('/api', securityVaultRouter);
 app.use('/api', featuresRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api', parityRouter);

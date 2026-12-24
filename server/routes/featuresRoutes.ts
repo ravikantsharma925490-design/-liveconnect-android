@@ -716,7 +716,7 @@ featuresRouter.post('/account/delete', requireAuth, (req: AuthedRequest, res) =>
     res.status(400).json({ error: 'Type DELETE exactly to confirm permanent account removal.' });
     return;
   }
-  if (user.password_hash && password && !verifyPassword(password, user.password_hash)) {
+  if (user.password_hash && (!password || !verifyPassword(password, user.password_hash))) {
     res.status(401).json({ error: 'Incorrect current password.' });
     return;
   }

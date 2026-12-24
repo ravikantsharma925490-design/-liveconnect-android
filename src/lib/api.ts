@@ -125,21 +125,32 @@ export async function apiRequest<T = Record<string, any>>(
   }
 
   let res: Response;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 25_000);
   try {
     res = await fetch(apiUrl(path), {
       method: options.method || 'GET',
       headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: controller.signal
     });
   } catch (err) {
+    const isAbort = err instanceof DOMException && err.name === 'AbortError';
     throw new ApiError(
-      err instanceof Error ? err.message : 'Network error. Please wait while server reconnects.',
+      isAbort
+        ? 'Server is waking up. Please wait a moment while LiveConnect reconnects.'
+        : err instanceof Error
+          ? err.message
+          : 'Network error. Please wait while server reconnects.',
       { status: 0, isNetworkError: true }
     );
+  } finally {
+    clearTimeout(timeoutId);
   }
 
-  // Silently persist auto-renewed session tokens issued by the server across deploys/rotations
-  const renewedToken = res.headers.get('X-Session-Renewed');
+  // Silently persist refreshed/renewed lcs1. session tokens issued across Render deploys/rotations
+  const renewedToken =
+    res.headers.get('X-Refreshed-Session-Token') || res.headers.get('X-Session-Renewed');
   if (renewedToken && renewedToken.startsWith('lcs1.')) {
     setStoredToken(renewedToken);
   }
@@ -165,7 +176,14 @@ export async function apiRequest<T = Record<string, any>>(
       status: res.status,
       code: data?.code,
       forceLogout: isForced,
-      isNetworkError: res.status >= 500 || res.status === 429 || res.status === 408
+      isNetworkError:
+        res.status === 0 ||
+        res.status === 408 ||
+        res.status === 429 ||
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504 ||
+        res.status >= 500
     });
   }
   return data;

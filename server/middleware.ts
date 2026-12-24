@@ -1,10 +1,23 @@
 import type { NextFunction, Request, Response } from 'express';
 import {
+  cacheSessionFirebaseToken,
+  restoreCredentialsFromFirestoreIfMissing,
+  restoreTwoStepFromFirestoreIfMissing
+} from './securityVault';
+import {
+  extractCallerFirebaseToken,
+  restoreUserAndProfileFromFirestore,
+  verifyFirebaseIdTokenClaims
+} from './firestoreBridge';
+import {
   db,
+  ensureFirebaseUserRowSynced,
   formatAuthUser,
   getProfileById,
   getUserBySessionToken,
+  isSessionTokenRevoked,
   resolveEffectiveAdminRole,
+  restoreFirebaseSessionRow,
   SUPER_ADMIN_EMAIL,
   updateSessionLastActive,
   verifySignedSessionToken,
@@ -37,6 +50,11 @@ export function extractBearerToken(req: Request): string {
   return '';
 }
 
+function setRefreshedTokenHeaders(res: Response, token: string): void {
+  res.setHeader('X-Refreshed-Session-Token', token);
+  res.setHeader('X-Session-Renewed', token);
+}
+
 export function resolveSessionFromRequest(req: Request): { user: DbUserRow; token: string; renewedToken?: string | null } | null {
   const token = extractBearerToken(req);
   if (!token) return null;
@@ -55,45 +73,108 @@ export function resolveSessionFromRequest(req: Request): { user: DbUserRow; toke
 
 export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const resolved = resolveSessionFromRequest(req);
-  if (!resolved) {
-    const token = extractBearerToken(req);
-    if (token) {
-      const parsed = verifySignedSessionToken(token, { allowExpired: true });
-      if (parsed?.uid) {
-        const uRow = db
-          .prepare('SELECT force_logout_after FROM users WHERE id = ? LIMIT 1')
-          .get(parsed.uid) as { force_logout_after?: string | null } | undefined;
-        if (uRow?.force_logout_after) {
-          const cutoffMs = Date.parse(uRow.force_logout_after);
-          if (Number.isFinite(cutoffMs) && parsed.iat * 1000 < cutoffMs - 2000) {
+  if (resolved) {
+    if (resolved.renewedToken) {
+      setRefreshedTokenHeaders(res, resolved.renewedToken);
+    }
+    const fbTok = extractCallerFirebaseToken(req);
+    if (fbTok) cacheSessionFirebaseToken(resolved.user.id, fbTok);
+    req.authUser = resolved.user;
+    req.authToken = resolved.token;
+    req.adminRole = resolveEffectiveAdminRole(resolved.user);
+    next();
+    return;
+  }
+
+  const bearerTok = extractBearerToken(req);
+  const headerFbTok = extractCallerFirebaseToken(req);
+  const candidateFbTok =
+    headerFbTok || (bearerTok && !bearerTok.startsWith('lcs1.') && !bearerTok.startsWith('lc_') ? bearerTok : null);
+
+  if (candidateFbTok) {
+    void (async () => {
+      const fbClaims = await verifyFirebaseIdTokenClaims(candidateFbTok);
+      if (fbClaims) {
+        const syncedUser = ensureFirebaseUserRowSynced(fbClaims);
+        if (syncedUser) {
+          cacheSessionFirebaseToken(syncedUser.id, candidateFbTok);
+          await restoreUserAndProfileFromFirestore(syncedUser.id, candidateFbTok);
+          const sessionRestored = restoreFirebaseSessionRow(
+            bearerTok && (bearerTok.startsWith('lcs1.') || bearerTok.startsWith('lc_')) ? bearerTok : '',
+            syncedUser.id,
+            {
+              userAgent: String(req.headers['user-agent'] || ''),
+              ip: req.ip || ''
+            },
+            null,
+            undefined,
+            fbClaims.authTimeMs
+          );
+          if (sessionRestored.revoked) {
             res.status(401).json({
-              error: 'Session terminated by administrator. Please sign in again.',
+              error: 'Session has been logged out or revoked. Please sign in again.',
               code: 'FORCE_LOGOUT',
               forceLogout: true
             });
             return;
           }
+          await Promise.all([
+            restoreTwoStepFromFirestoreIfMissing(syncedUser.id, candidateFbTok),
+            restoreCredentialsFromFirestoreIfMissing(syncedUser.id, candidateFbTok)
+          ]);
+          if (sessionRestored.replaced || (sessionRestored.token && sessionRestored.token !== bearerTok)) {
+            setRefreshedTokenHeaders(res, sessionRestored.token);
+          }
+          req.authUser = syncedUser;
+          req.authToken = sessionRestored.token;
+          req.adminRole = resolveEffectiveAdminRole(syncedUser);
+          next();
+          return;
         }
       }
-    }
-    res.status(401).json({ error: 'Authentication required' });
+
+      if (bearerTok && bearerTok.startsWith('lcs1.')) {
+        const parsed = verifySignedSessionToken(bearerTok, { allowExpired: true });
+        if (parsed?.uid && isSessionTokenRevoked(bearerTok, parsed.uid, parsed.iat * 1000)) {
+          res.status(401).json({
+            error: 'Session terminated or logged out. Please sign in again.',
+            code: 'FORCE_LOGOUT',
+            forceLogout: true
+          });
+          return;
+        }
+      }
+      res.status(401).json({ error: 'Authentication required' });
+    })().catch(() => {
+      if (!res.headersSent) {
+        res.status(401).json({ error: 'Authentication required' });
+      }
+    });
     return;
   }
-  if (resolved.renewedToken) {
-    res.setHeader('X-Session-Renewed', resolved.renewedToken);
+
+  if (bearerTok && bearerTok.startsWith('lcs1.')) {
+    const parsed = verifySignedSessionToken(bearerTok, { allowExpired: true });
+    if (parsed?.uid && isSessionTokenRevoked(bearerTok, parsed.uid, parsed.iat * 1000)) {
+      res.status(401).json({
+        error: 'Session terminated or logged out. Please sign in again.',
+        code: 'FORCE_LOGOUT',
+        forceLogout: true
+      });
+      return;
+    }
   }
-  req.authUser = resolved.user;
-  req.authToken = resolved.token;
-  req.adminRole = resolveEffectiveAdminRole(resolved.user);
-  next();
+  res.status(401).json({ error: 'Authentication required' });
 }
 
 export function optionalAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const resolved = resolveSessionFromRequest(req);
   if (resolved) {
     if (resolved.renewedToken) {
-      res.setHeader('X-Session-Renewed', resolved.renewedToken);
+      setRefreshedTokenHeaders(res, resolved.renewedToken);
     }
+    const fbTok = extractCallerFirebaseToken(req);
+    if (fbTok) cacheSessionFirebaseToken(resolved.user.id, fbTok);
     req.authUser = resolved.user;
     req.authToken = resolved.token;
     req.adminRole = resolveEffectiveAdminRole(resolved.user);
@@ -113,7 +194,7 @@ export function requireStaff(req: AuthedRequest, res: Response, next: NextFuncti
     return;
   }
   if (resolved.renewedToken) {
-    res.setHeader('X-Session-Renewed', resolved.renewedToken);
+    setRefreshedTokenHeaders(res, resolved.renewedToken);
   }
   req.authUser = resolved.user;
   req.authToken = resolved.token;

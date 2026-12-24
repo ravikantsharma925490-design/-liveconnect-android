@@ -171,10 +171,10 @@ export default function App() {
       });
     });
 
-  const recoverViaFirebaseAuth = async (): Promise<boolean> => {
+  const recoverViaFirebaseAuth = async (): Promise<'ok' | 'transient' | 'none'> => {
     try {
       const fbUser = await waitForFirebaseUser();
-      if (!fbUser || !fbUser.email) return false;
+      if (!fbUser || !fbUser.email) return 'none';
       const synced = await apiRequest<{
         token: string;
         user: AuthUser;
@@ -188,24 +188,29 @@ export default function App() {
           email: fbUser.email,
           displayName: fbUser.displayName,
           photoURL: fbUser.photoURL,
-          provider: fbUser.providerData?.[0]?.providerId === 'password' ? 'email' : 'google'
+          provider: fbUser.providerData?.[0]?.providerId === 'password' ? 'email' : 'google',
+          currentToken: getStoredToken() || undefined
         }
       });
-      if (!synced?.token || !synced?.user) return false;
+      if (!synced?.token || !synced?.user) return 'transient';
       setStoredToken(synced.token);
       setUser(synced.user);
-      setProfile(synced.profile);
+      setProfile((prev) => synced.profile || prev);
       setNeedsOnboarding(Boolean(synced.needsOnboarding));
       setAdminRole(synced.adminRole || synced.user.admin_role || 'none');
       setCachedAuthSnapshot({
         user: synced.user,
-        profile: synced.profile,
+        profile: synced.profile || getCachedAuthSnapshot()?.profile || null,
         adminRole: synced.adminRole || synced.user.admin_role || 'none',
         needsOnboarding: Boolean(synced.needsOnboarding)
       });
-      return true;
-    } catch {
-      return false;
+      return 'ok';
+    } catch (err) {
+      const apiErr = err instanceof ApiError ? err : null;
+      if (!apiErr || apiErr.isNetworkError || apiErr.status === 0 || apiErr.status >= 500 || apiErr.status === 429) {
+        return 'transient';
+      }
+      return 'none';
     }
   };
 
@@ -224,9 +229,13 @@ export default function App() {
 
     if (!token) {
       // Try seamless recovery from persistent Firebase Auth session if token was cleared
-      const recovered = await recoverViaFirebaseAuth();
-      if (!recovered && cached?.user) {
+      const status = await recoverViaFirebaseAuth();
+      if (status === 'none' && cached?.user) {
         setCachedAuthSnapshot(null);
+      } else if (status === 'transient' && retryCount < 3) {
+        setTimeout(() => {
+          void hydrateSession(retryCount + 1);
+        }, (retryCount + 1) * 3000);
       }
       setBooting(false);
       return;
@@ -242,16 +251,17 @@ export default function App() {
         maintenanceMode: boolean;
       }>('/api/auth/me');
       const nextAdminRole = res.adminRole || res.user?.admin_role || 'none';
-      const nextNeedsOnboarding = Boolean(res.needsOnboarding);
+      const nextProfile = res.profile || cached?.profile || null;
+      const nextNeedsOnboarding = res.profile ? Boolean(res.needsOnboarding) : Boolean(cached?.needsOnboarding && !nextProfile);
       setUser(res.user);
-      setProfile(res.profile);
+      setProfile(nextProfile);
       setNeedsOnboarding(nextNeedsOnboarding);
       setAdminRole(nextAdminRole);
       setUnreadNotifications(res.unreadNotifications || 0);
       setMaintenanceMode(Boolean(res.maintenanceMode));
       setCachedAuthSnapshot({
         user: res.user,
-        profile: res.profile,
+        profile: nextProfile,
         adminRole: nextAdminRole,
         needsOnboarding: nextNeedsOnboarding
       });
@@ -294,13 +304,20 @@ export default function App() {
 
       // On non-forced 401 (e.g. token from an old wiped deploy), try silent Firebase session recovery first
       if (apiErr.status === 401) {
-        const recovered = await recoverViaFirebaseAuth();
-        if (recovered) {
+        const status = await recoverViaFirebaseAuth();
+        if (status === 'ok') {
           setBooting(false);
           return;
         }
-        // Keep cached user signed in only if offline/transient; otherwise leave token cleared only when unrecoverable
-        if (!cached?.user) {
+        if (status === 'transient' && retryCount < 3) {
+          setTimeout(() => {
+            void hydrateSession(retryCount + 1);
+          }, (retryCount + 1) * 3000);
+          setBooting(false);
+          return;
+        }
+        // Only clear local session token when unrecoverable AND no cached user exists (never on transient errors)
+        if (status === 'none' && !cached?.user) {
           setStoredToken(null);
           setCachedAuthSnapshot(null);
           setUser(null);

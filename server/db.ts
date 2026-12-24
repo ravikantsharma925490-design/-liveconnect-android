@@ -1407,6 +1407,12 @@ function getSessionAesKey(): Buffer {
     .digest();
 }
 
+function getSessionAesKeyCandidates(): Buffer[] {
+  return getSessionSigningSecretCandidates().map((secret) =>
+    crypto.createHash('sha256').update(`lcs1-aes-v1:${secret}`).digest()
+  );
+}
+
 function encryptSessionPriv(obj: Record<string, any>): string | null {
   try {
     const iv = crypto.randomBytes(12);
@@ -1427,10 +1433,15 @@ function decryptSessionPriv<T = { p?: string; a?: number; ff?: number; ul?: numb
     const iv = Buffer.from(parts[0], 'base64url');
     const enc = Buffer.from(parts[1], 'base64url');
     const tag = Buffer.from(parts[2], 'base64url');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', getSessionAesKey(), iv);
-    decipher.setAuthTag(tag);
-    const dec = Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
-    return JSON.parse(dec) as T;
+    for (const key of getSessionAesKeyCandidates()) {
+      try {
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+        decipher.setAuthTag(tag);
+        const dec = Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+        return JSON.parse(dec) as T;
+      } catch {}
+    }
+    return null;
   } catch {
     return null;
   }
@@ -2399,6 +2410,75 @@ export function hydrateWipedUserAndProfileFromSignedPayload(
   return userRow;
 }
 
+export interface FirebaseUserClaims {
+  uid: string;
+  email: string;
+  emailVerified?: boolean;
+  displayName?: string | null;
+  photoURL?: string | null;
+  provider?: string | null;
+  authTimeMs?: number;
+}
+
+/**
+ * Ensures a SQLite users row exists and matches verified Firebase ID token claims.
+ * Transparently recreates wiped user rows after a Render deploy without resetting roles,
+ * security settings, or existing profile data.
+ */
+export function ensureFirebaseUserRowSynced(fbClaims: FirebaseUserClaims): DbUserRow | undefined {
+  const uid = String(fbClaims.uid || '').trim();
+  const cleanEmail = String(fbClaims.email || '').trim().toLowerCase();
+  if (!uid || !cleanEmail) return undefined;
+
+  const nowIso = new Date().toISOString();
+  let userRow = db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(uid) as unknown as
+    | DbUserRow
+    | undefined;
+
+  if (!userRow) {
+    const byEmail = db
+      .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1')
+      .get(cleanEmail) as unknown as DbUserRow | undefined;
+    if (byEmail) {
+      userRow = byEmail;
+    } else {
+      const isSuperAdmin = cleanEmail === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(fbClaims.emailVerified);
+      const metaObj: Record<string, any> = {
+        full_name: fbClaims.displayName || cleanEmail.split('@')[0],
+        display_name: fbClaims.displayName || cleanEmail.split('@')[0],
+        ...(fbClaims.photoURL ? { avatar_url: fbClaims.photoURL } : {}),
+        provider: fbClaims.provider || 'google'
+      };
+      db.prepare(
+        `INSERT OR IGNORE INTO users (
+          id, email, password_hash, email_confirmed, user_metadata, role, admin_role, status, is_verified, last_active_at, created_at, updated_at
+        ) VALUES (?, ?, NULL, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`
+      ).run(
+        uid,
+        cleanEmail,
+        fbClaims.emailVerified ? 1 : 0,
+        JSON.stringify(metaObj),
+        isSuperAdmin ? 'admin' : 'user',
+        isSuperAdmin ? 'super_admin' : 'none',
+        isSuperAdmin ? 1 : 0,
+        nowIso,
+        nowIso,
+        nowIso
+      );
+      userRow = db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(uid) as unknown as
+        | DbUserRow
+        | undefined;
+    }
+  } else if (fbClaims.emailVerified && !userRow.email_confirmed) {
+    try {
+      db.prepare('UPDATE users SET email_confirmed = 1, updated_at = ? WHERE id = ?').run(nowIso, userRow.id);
+      userRow.email_confirmed = 1;
+    } catch {}
+  }
+
+  return userRow;
+}
+
 export function restoreFirebaseSessionRow(
   token: string,
   userId: string,
@@ -2569,13 +2649,21 @@ export function getUserBySessionToken(token: string, deviceMetaOverride?: Sessio
     | undefined;
   if (!userRow) return null;
   if (token.startsWith('lcs1.')) {
-    const secRow = db
-      .prepare('SELECT two_step_enabled FROM user_security WHERE user_id = ? LIMIT 1')
-      .get(userRow.id) as { two_step_enabled?: number } | undefined;
-    if (!secRow || !secRow.two_step_enabled) {
-      const parsedTok = verifySignedSessionToken(token);
-      if (parsedTok?.ts) {
+    const parsedTok = verifySignedSessionToken(token, { allowExpired: true });
+    if (parsedTok?.ts) {
+      const secRow = db
+        .prepare('SELECT two_step_enabled FROM user_security WHERE user_id = ? LIMIT 1')
+        .get(userRow.id) as { two_step_enabled?: number } | undefined;
+      if (!secRow || !secRow.two_step_enabled) {
         restoreUserSecurityFromSnapshotBlob(userRow.id, parsedTok.ts);
+      }
+    }
+    if (parsedTok?.cr) {
+      const pkCount = Number(
+        (db.prepare('SELECT COUNT(*) AS cnt FROM passkeys WHERE user_id = ?').get(userRow.id) as { cnt?: number })?.cnt || 0
+      );
+      if (!userRow.password_hash || pkCount === 0) {
+        restoreUserCredentialsFromSnapshotBlob(userRow.id, parsedTok.cr);
       }
     }
   }

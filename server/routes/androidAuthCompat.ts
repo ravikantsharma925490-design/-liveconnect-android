@@ -15,9 +15,17 @@ import {
 import {
   buildOtpEmailHtml,
   buildPasswordResetEmailHtml,
+  buildTwoStepOtpEmailHtml,
+  checkOtpRateLimit,
+  getVerificationStatus,
+  hashOtpCode,
   isSmtpConfigured,
+  issueLinkModeToken,
+  OTP_CONSTANTS,
+  recordOtpSendEvent,
   resolvePublicBaseUrl,
-  sendTransactionalEmail
+  sendTransactionalEmail,
+  verifyOtpHash
 } from '../email';
 import {
   cleanUsername,
@@ -93,60 +101,97 @@ androidAuthCompatRouter.post('/auth/otp/send', async (req, res) => {
     return;
   }
   const type = String(req.body?.type || 'signup').trim();
-  const otp = String(req.body?.code || Math.floor(100000 + Math.random() * 900000));
-  const now = nowIso();
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const status = getVerificationStatus(email, type === 'reset' ? 'reset' : 'signup');
+  const expiresAt = new Date(Date.now() + OTP_CONSTANTS.ttlMinutes * 60 * 1000).toISOString();
 
-  db.prepare(
-    'INSERT INTO user_otps (id, email, otp_code, type, verified, expires_at, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)'
-  ).run(makeId('otp'), email, otp, type, expiresAt, now);
-
-  const delivery = await sendTransactionalEmail({
-    to: email,
-    subject: 'Your LiveConnect verification code',
-    html: buildOtpEmailHtml(otp, 10),
-    text: `Your LiveConnect verification code is ${otp}. It expires in 10 minutes.`
-  });
-
-  if (!delivery.ok && delivery.reason === 'quota_exceeded') {
+  if (status.mode === 'verification_link') {
     res.json({
       ok: true,
-      mode: 'link',
-      limitReached: true,
+      success: true,
+      mode: 'verification_link',
+      limitReached: status.limitReached,
+      reason: status.limitReached ? 'daily_limit_reached' : 'smtp_unavailable',
+      linkModeToken: status.linkModeToken,
       expiresAt
     });
     return;
   }
 
+  const rl = checkOtpRateLimit(email, type);
+  if (!rl.allowed) {
+    res.status(429).json({ ok: false, error: rl.error, retryAfterSeconds: rl.retryAfterSeconds });
+    return;
+  }
+
+  const otp = String(crypto.randomInt(100000, 999999));
+  const otpHash = hashOtpCode(otp, email, type);
+  const now = nowIso();
+
+  db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(email, type);
+  db.prepare(
+    'INSERT INTO user_otps (id, email, otp_code, type, verified, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)'
+  ).run(makeId('otp'), email, otpHash, type, expiresAt, now);
+
+  const delivery = await sendTransactionalEmail({
+    to: email,
+    subject: 'Your LiveConnect verification code',
+    html: buildOtpEmailHtml(otp, OTP_CONSTANTS.ttlMinutes),
+    text: `Your LiveConnect verification code is ${otp}. It expires in ${OTP_CONSTANTS.ttlMinutes} minutes.`,
+    countsTowardOtpQuota: true
+  });
+
+  if (!delivery.ok) {
+    db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(email, type);
+    res.json({
+      ok: true,
+      success: true,
+      mode: 'verification_link',
+      limitReached: delivery.reason === 'quota_exceeded',
+      reason: delivery.reason === 'quota_exceeded' ? 'daily_limit_reached' : 'smtp_unavailable',
+      linkModeToken: issueLinkModeToken(email, type === 'reset' ? 'reset' : 'signup'),
+      expiresAt
+    });
+    return;
+  }
+
+  recordOtpSendEvent(email, type);
   res.json({
     ok: true,
+    success: true,
     mode: 'otp',
     limitReached: false,
-    expiresAt,
-    ...(process.env.NODE_ENV !== 'production' && !isSmtpConfigured() ? { otpPreview: otp } : {})
+    expiresAt
   });
 });
 
 androidAuthCompatRouter.post('/auth/otp/verify', (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const code = String(req.body?.code || req.body?.otp || '').replace(/\D/g, '');
+  const type = String(req.body?.type || 'signup').trim();
   if (!email || code.length !== 6) {
     res.status(400).json({ ok: false, error: 'Email and 6-digit code are required' });
     return;
   }
   const row = db
     .prepare(
-      `SELECT id, otp_code, expires_at FROM user_otps
-       WHERE email = ? AND verified = 0
+      `SELECT id, otp_code, type, attempts, expires_at FROM user_otps
+       WHERE LOWER(email) = LOWER(?) AND verified = 0
        ORDER BY created_at DESC LIMIT 1`
     )
-    .get(email) as { id: string; otp_code: string; expires_at: string } | undefined;
+    .get(email) as { id: string; otp_code: string; type: string; attempts: number; expires_at: string } | undefined;
 
   if (!row || new Date(row.expires_at).getTime() < Date.now()) {
     res.status(400).json({ ok: false, error: 'Verification code expired or not found' });
     return;
   }
-  if (row.otp_code !== code) {
+  if (Number(row.attempts || 0) >= OTP_CONSTANTS.maxAttempts) {
+    db.prepare('DELETE FROM user_otps WHERE id = ?').run(row.id);
+    res.status(429).json({ ok: false, error: 'Too many invalid attempts. Request a new code.' });
+    return;
+  }
+  if (!verifyOtpHash(code, row.otp_code, email, row.type || type)) {
+    const nextAttempts = Number(row.attempts || 0) + 1;
+    db.prepare('UPDATE user_otps SET attempts = ? WHERE id = ?').run(nextAttempts, row.id);
     res.status(400).json({ ok: false, error: 'Invalid verification code' });
     return;
   }
@@ -160,27 +205,63 @@ androidAuthCompatRouter.post('/auth/2fa/send', async (req, res) => {
     res.status(400).json({ ok: false, error: 'Valid email is required' });
     return;
   }
-  const otp = String(req.body?.code || Math.floor(100000 + Math.random() * 900000));
-  const now = nowIso();
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const status = getVerificationStatus(email, 'login_2fa');
+  const expiresAt = new Date(Date.now() + OTP_CONSTANTS.ttlMinutes * 60 * 1000).toISOString();
 
+  if (status.mode === 'verification_link') {
+    res.json({
+      ok: true,
+      success: true,
+      mode: 'verification_link',
+      limitReached: status.limitReached,
+      reason: status.limitReached ? 'daily_limit_reached' : 'smtp_unavailable',
+      linkModeToken: status.linkModeToken,
+      expiresAt
+    });
+    return;
+  }
+
+  const rl = checkOtpRateLimit(email, 'login_2fa');
+  if (!rl.allowed) {
+    res.status(429).json({ ok: false, error: rl.error, retryAfterSeconds: rl.retryAfterSeconds });
+    return;
+  }
+
+  const otp = String(crypto.randomInt(100000, 999999));
+  const otpHash = hashOtpCode(otp, email, 'login_2fa');
+  const now = nowIso();
+
+  db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(email, 'login_2fa');
   db.prepare(
-    'INSERT INTO user_otps (id, email, otp_code, type, verified, expires_at, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)'
-  ).run(makeId('otp'), email, otp, '2fa', expiresAt, now);
+    'INSERT INTO user_otps (id, email, otp_code, type, verified, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)'
+  ).run(makeId('otp'), email, otpHash, 'login_2fa', expiresAt, now);
 
   const delivery = await sendTransactionalEmail({
     to: email,
     subject: 'Your LiveConnect 2-Step Verification code',
-    html: buildOtpEmailHtml(otp, 10),
-    text: `Your LiveConnect 2-Step Verification code is ${otp}.`
+    html: buildTwoStepOtpEmailHtml(otp, OTP_CONSTANTS.ttlMinutes),
+    text: `Your LiveConnect 2-Step Verification code is ${otp}.`,
+    countsTowardOtpQuota: true
   });
 
-  if (!delivery.ok && delivery.reason === 'quota_exceeded') {
-    res.json({ ok: true, mode: 'link', limitReached: true, expiresAt });
+  if (!delivery.ok) {
+    db.prepare('DELETE FROM user_otps WHERE LOWER(email) = LOWER(?) AND type = ?').run(email, 'login_2fa');
+    res.json({
+      ok: true,
+      success: true,
+      mode: 'verification_link',
+      limitReached: delivery.reason === 'quota_exceeded',
+      reason: delivery.reason === 'quota_exceeded' ? 'daily_limit_reached' : 'smtp_unavailable',
+      linkModeToken: issueLinkModeToken(email, 'login_2fa'),
+      expiresAt
+    });
     return;
   }
+
+  recordOtpSendEvent(email, 'login_2fa');
   res.json({
     ok: true,
+    success: true,
     mode: 'otp',
     limitReached: false,
     expiresAt
@@ -197,13 +278,24 @@ androidAuthCompatRouter.post('/auth/2fa/verify', (req, res) => {
   const row = email
     ? (db
         .prepare(
-          `SELECT id, otp_code, expires_at FROM user_otps
-           WHERE email = ? AND verified = 0
+          `SELECT id, otp_code, type, attempts, expires_at FROM user_otps
+           WHERE LOWER(email) = LOWER(?) AND verified = 0
            ORDER BY created_at DESC LIMIT 1`
         )
-        .get(email) as { id: string; otp_code: string; expires_at: string } | undefined)
+        .get(email) as { id: string; otp_code: string; type: string; attempts: number; expires_at: string } | undefined)
     : undefined;
-  if (!row || new Date(row.expires_at).getTime() < Date.now() || row.otp_code !== code) {
+  if (!row || new Date(row.expires_at).getTime() < Date.now()) {
+    res.status(400).json({ ok: false, error: 'Invalid or expired code' });
+    return;
+  }
+  if (Number(row.attempts || 0) >= OTP_CONSTANTS.maxAttempts) {
+    db.prepare('DELETE FROM user_otps WHERE id = ?').run(row.id);
+    res.status(429).json({ ok: false, error: 'Too many invalid attempts. Request a new code.' });
+    return;
+  }
+  if (!verifyOtpHash(code, row.otp_code, email, row.type || 'login_2fa')) {
+    const nextAttempts = Number(row.attempts || 0) + 1;
+    db.prepare('UPDATE user_otps SET attempts = ? WHERE id = ?').run(nextAttempts, row.id);
     res.status(400).json({ ok: false, error: 'Invalid or expired code' });
     return;
   }

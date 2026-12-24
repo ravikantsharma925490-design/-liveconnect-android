@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request } from 'express';
-import { db } from './db';
+import { db, SUPER_ADMIN_EMAIL, type DbProfileRow, type DbUserRow } from './db';
 
 interface FirebaseAppletConfig {
   projectId?: string;
@@ -115,8 +115,77 @@ async function getServiceAccountToken(): Promise<string | null> {
 }
 
 export function extractCallerFirebaseToken(req: Request): string | null {
-  const token = String(req.headers['x-firebase-id-token'] || '').trim();
+  const token = String(req.headers['x-firebase-id-token'] || req.headers['x-firebase-token'] || '').trim();
   return token || null;
+}
+
+export interface VerifiedFirebaseTokenClaims {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  displayName: string | null;
+  photoURL: string | null;
+  provider: string;
+  authTimeMs: number | undefined;
+}
+
+export async function verifyFirebaseIdTokenClaims(
+  idToken: string | null | undefined
+): Promise<VerifiedFirebaseTokenClaims | null> {
+  const tok = String(idToken || '').trim();
+  if (!tok || tok.startsWith('lcs1.') || tok.startsWith('lc_')) return null;
+  const cfg = loadConfig();
+  const apiKey =
+    cfg.apiKey ||
+    String(process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || '').trim();
+  if (!apiKey) return null;
+  try {
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: tok }),
+        signal: AbortSignal.timeout(5000)
+      }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      users?: Array<{
+        localId?: string;
+        email?: string;
+        emailVerified?: boolean;
+        displayName?: string;
+        photoUrl?: string;
+        lastLoginAt?: string;
+        providerUserInfo?: Array<{ providerId?: string }>;
+      }>;
+    };
+    const user = data.users?.[0];
+    if (!user?.localId || !user?.email) return null;
+    const providerRaw = String(user.providerUserInfo?.[0]?.providerId || 'google');
+    const provider = providerRaw === 'password' ? 'email' : providerRaw.includes('google') ? 'google' : providerRaw;
+    const authTimeMs = user.lastLoginAt && Number.isFinite(Number(user.lastLoginAt)) ? Number(user.lastLoginAt) : undefined;
+    return {
+      uid: String(user.localId),
+      email: String(user.email).trim().toLowerCase(),
+      emailVerified: Boolean(user.emailVerified),
+      displayName: user.displayName ? String(user.displayName).trim().slice(0, 80) : null,
+      photoURL: user.photoUrl ? String(user.photoUrl).trim().slice(0, 1024) : null,
+      provider,
+      authTimeMs
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyFirebaseIdTokenEmail(
+  idToken: string | null | undefined
+): Promise<{ uid: string; email: string; emailVerified: boolean } | null> {
+  const claims = await verifyFirebaseIdTokenClaims(idToken);
+  if (!claims) return null;
+  return { uid: claims.uid, email: claims.email, emailVerified: claims.emailVerified };
 }
 
 async function resolveBearerToken(callerToken?: string | null): Promise<string | null> {
@@ -249,9 +318,13 @@ async function listFirestoreCollection(collectionPath: string): Promise<Array<{ 
   }
 }
 
-async function getFirestoreDoc(collectionPath: string, docId: string): Promise<Record<string, any> | null> {
+export async function getFirestoreDoc(
+  collectionPath: string,
+  docId: string,
+  callerToken?: string | null
+): Promise<Record<string, any> | null> {
   const baseUrl = getBaseUrl();
-  const bearer = await getServiceAccountToken();
+  const bearer = await resolveBearerToken(callerToken);
   if (!baseUrl || !bearer) return null;
   try {
     const res = await fetch(`${baseUrl}/${collectionPath}/${encodeURIComponent(docId)}`, {
@@ -374,6 +447,280 @@ export function mirrorForceLogout(userId: string, isoTimestamp: string, callerTo
     { forceLogoutAfter: isoTimestamp },
     callerToken
   );
+}
+
+function clampPastDate(iso: string | null | undefined): Date {
+  const maxAllowed = Date.now() - 1500;
+  const parsed = iso ? Date.parse(iso) : maxAllowed;
+  const safe = Number.isFinite(parsed) ? Math.min(parsed, maxAllowed) : maxAllowed;
+  return new Date(Math.max(0, safe));
+}
+
+function cleanHandleForFirestore(raw: string | null | undefined, uid: string): string {
+  const cleaned = String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '')
+    .slice(0, 30);
+  if (cleaned.length >= 3) return cleaned;
+  return `user_${uid.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 8)}`.padEnd(6, '0').slice(0, 30);
+}
+
+/**
+ * Mirrors the user's account & profile to Firestore following firestore.rules 1:1
+ * (`public_profiles/{uid}` and `users/{uid}/private/info`) so Render container
+ * wipes can always rehydrate accounts and profiles cleanly.
+ */
+export async function mirrorUserAccountAndProfile(
+  userId: string,
+  callerToken?: string | null
+): Promise<boolean> {
+  if (!userId) return false;
+  const userRow = db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').get(userId) as unknown as
+    | DbUserRow
+    | undefined;
+  const profileRow = db.prepare('SELECT * FROM profiles WHERE id = ? LIMIT 1').get(userId) as unknown as
+    | DbProfileRow
+    | undefined;
+  if (!userRow && !profileRow) return false;
+
+  const saToken = await getServiceAccountToken();
+  const isSa = Boolean(saToken);
+  const effectiveTok = saToken || callerToken || null;
+  if (!effectiveTok) return false;
+
+  const nowClamped = clampPastDate(new Date().toISOString());
+  let anyOk = false;
+
+  if (userRow) {
+    const privPath = `users/${encodeURIComponent(userId)}/private`;
+    const existingPriv = await getFirestoreDoc(privPath, 'info', effectiveTok);
+    const validAge =
+      profileRow?.age && Number(profileRow.age) >= 18 && Number(profileRow.age) <= 120
+        ? Math.floor(Number(profileRow.age))
+        : null;
+    const roleVal =
+      userRow.role === 'admin' || userRow.role === 'moderator' ? userRow.role : 'user';
+    const adminRoleVal =
+      userRow.admin_role === 'super_admin' || userRow.admin_role === 'moderator' || userRow.admin_role === 'support'
+        ? userRow.admin_role
+        : 'none';
+    const statusVal =
+      userRow.status === 'restricted' ||
+      userRow.status === 'suspended' ||
+      userRow.status === 'disabled' ||
+      userRow.status === 'deactivated'
+        ? userRow.status
+        : 'active';
+
+    const privPayload: Record<string, unknown> =
+      existingPriv && !isSa
+        ? {
+            email: userRow.email || null,
+            phoneNumber: profileRow?.phone_number || userRow.phone || null,
+            phoneHash: profileRow?.phone_hash || null,
+            age: validAge,
+            lastActiveAt: userRow.last_active_at || nowClamped.toISOString(),
+            updatedAt: nowClamped
+          }
+        : {
+            id: userId,
+            email: userRow.email || null,
+            phoneNumber: profileRow?.phone_number || userRow.phone || null,
+            phoneHash: profileRow?.phone_hash || null,
+            age: validAge,
+            role: isSa ? roleVal : 'user',
+            adminRole: isSa ? adminRoleVal : 'none',
+            isVerified: isSa ? Boolean(userRow.is_verified || profileRow?.is_verified) : false,
+            status: statusVal,
+            lastActiveAt: userRow.last_active_at || nowClamped.toISOString(),
+            createdAt: existingPriv?.createdAt ? clampPastDate(String(existingPriv.createdAt)) : clampPastDate(userRow.created_at),
+            updatedAt: nowClamped
+          };
+
+    const okPriv = await mirrorFirestoreDoc(privPath, 'info', privPayload, effectiveTok);
+    if (okPriv) anyOk = true;
+  }
+
+  if (profileRow) {
+    const existingPub = await getFirestoreDoc('public_profiles', userId, effectiveTok);
+    const safeUsername = cleanHandleForFirestore(profileRow.username, userId);
+    const safeDisplay = String(profileRow.display_name || safeUsername).trim().slice(0, 80) || safeUsername;
+    const pubPayload: Record<string, unknown> =
+      existingPub && !isSa
+        ? {
+            username: safeUsername,
+            displayName: safeDisplay,
+            avatarUrl: profileRow.avatar_url ? String(profileRow.avatar_url).slice(0, 1024) : null,
+            bio: profileRow.bio ? String(profileRow.bio).slice(0, 300) : null,
+            gender: profileRow.gender ? String(profileRow.gender).slice(0, 32) : null,
+            country: profileRow.country ? String(profileRow.country).slice(0, 64) : null,
+            isOnline: Boolean(profileRow.is_online),
+            isPrivate: Boolean(profileRow.is_private),
+            bubbleStyle: profileRow.bubble_style ? String(profileRow.bubble_style).slice(0, 32) : null,
+            lastSeen: nowClamped,
+            updatedAt: nowClamped
+          }
+        : {
+            id: userId,
+            username: safeUsername,
+            displayName: safeDisplay,
+            avatarUrl: profileRow.avatar_url ? String(profileRow.avatar_url).slice(0, 1024) : null,
+            bio: profileRow.bio ? String(profileRow.bio).slice(0, 300) : null,
+            gender: profileRow.gender ? String(profileRow.gender).slice(0, 32) : null,
+            country: profileRow.country ? String(profileRow.country).slice(0, 64) : null,
+            isOnline: Boolean(profileRow.is_online),
+            isPublic: true,
+            isVerified: isSa ? Boolean(profileRow.is_verified) : false,
+            isPrivate: Boolean(profileRow.is_private),
+            bubbleStyle: profileRow.bubble_style ? String(profileRow.bubble_style).slice(0, 32) : null,
+            lastSeen: nowClamped,
+            createdAt: existingPub?.createdAt ? clampPastDate(String(existingPub.createdAt)) : clampPastDate(profileRow.created_at),
+            updatedAt: nowClamped
+          };
+
+    const okPub = await mirrorFirestoreDoc('public_profiles', userId, pubPayload, effectiveTok);
+    if (okPub) anyOk = true;
+  }
+
+  return anyOk;
+}
+
+/**
+ * Rehydrates missing SQLite `users` and `profiles` rows from Firestore
+ * (`users/{uid}/private/info` + `public_profiles/{uid}`, with fallback to
+ * legacy `users/{uid}` and `profiles/{uid}` docs if present).
+ * Never overwrites an already-populated local profile or disables security state.
+ */
+export async function restoreUserAndProfileFromFirestore(
+  userId: string,
+  callerToken?: string | null
+): Promise<boolean> {
+  if (!userId) return false;
+  const localUser = db.prepare('SELECT id, email, force_logout_after FROM users WHERE id = ? LIMIT 1').get(userId) as
+    | { id?: string; email?: string; force_logout_after?: string | null }
+    | undefined;
+  const localProfile = db.prepare('SELECT id, phone_number, age FROM profiles WHERE id = ? LIMIT 1').get(userId) as
+    | { id?: string; phone_number?: string | null; age?: number | null }
+    | undefined;
+
+  if (localUser?.id && localProfile?.id && localProfile.phone_number && Number(localProfile.age || 0) >= 18) {
+    return false;
+  }
+
+  const [privDoc, pubDoc] = await Promise.all([
+    getFirestoreDoc(`users/${encodeURIComponent(userId)}/private`, 'info', callerToken),
+    getFirestoreDoc('public_profiles', userId, callerToken)
+  ]);
+
+  const legacyUserDoc = !privDoc ? await getFirestoreDoc('users', userId, callerToken) : null;
+  const legacyProfileDoc = !pubDoc ? await getFirestoreDoc('profiles', userId, callerToken) : null;
+
+  const pInfo = privDoc || legacyUserDoc;
+  const pPub = pubDoc || legacyProfileDoc;
+  if (!pInfo && !pPub) return false;
+
+  const now = new Date().toISOString();
+  let changed = false;
+
+  if (!localUser?.id) {
+    const email = String(pInfo?.email || `${userId}@restored.liveconnect.local`).trim().toLowerCase();
+    const isSuper = email === SUPER_ADMIN_EMAIL.toLowerCase();
+    const role = isSuper ? 'admin' : pInfo?.role === 'admin' || pInfo?.role === 'moderator' ? pInfo.role : 'user';
+    const adminRole = isSuper
+      ? 'super_admin'
+      : pInfo?.adminRole === 'super_admin' || pInfo?.adminRole === 'moderator' || pInfo?.adminRole === 'support'
+        ? pInfo.adminRole
+        : 'none';
+    const createdAt = pInfo?.createdAt ? String(pInfo.createdAt) : pPub?.createdAt ? String(pPub.createdAt) : now;
+    const phone = pInfo?.phoneNumber ? String(pInfo.phoneNumber) : null;
+    const forceLogoutAfter = pInfo?.forceLogoutAfter ? String(pInfo.forceLogoutAfter) : null;
+    const displayName = String(pPub?.displayName || pPub?.username || email.split('@')[0]);
+    try {
+      db.prepare(
+        `INSERT OR IGNORE INTO users (
+          id, email, password_hash, email_confirmed, phone, user_metadata, role, admin_role, status, is_verified, force_logout_after, last_active_at, created_at, updated_at
+        ) VALUES (?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        userId,
+        email,
+        phone,
+        JSON.stringify({ full_name: displayName, display_name: displayName, provider: 'firebase_restore' }),
+        role,
+        adminRole,
+        typeof pInfo?.status === 'string' ? pInfo.status : 'active',
+        pInfo?.isVerified || pPub?.isVerified || isSuper ? 1 : 0,
+        forceLogoutAfter,
+        pInfo?.lastActiveAt ? String(pInfo.lastActiveAt) : now,
+        createdAt,
+        now
+      );
+      changed = true;
+    } catch {}
+  } else if (pInfo?.forceLogoutAfter && !localUser.force_logout_after) {
+    try {
+      db.prepare('UPDATE users SET force_logout_after = ? WHERE id = ?').run(String(pInfo.forceLogoutAfter), userId);
+    } catch {}
+  }
+
+  if (!localProfile?.id && (pPub?.username || pInfo?.email)) {
+    const email = String(pInfo?.email || localUser?.email || '').trim().toLowerCase() || null;
+    let safeUsername = cleanHandleForFirestore(pPub?.username || email?.split('@')[0], userId);
+    const taken = db.prepare('SELECT id FROM profiles WHERE LOWER(username) = LOWER(?) LIMIT 1').get(safeUsername) as
+      | { id?: string }
+      | undefined;
+    if (taken && taken.id !== userId) {
+      safeUsername = `${safeUsername.slice(0, 22)}_${userId.slice(0, 5)}`.toLowerCase();
+    }
+    const createdAt = pPub?.createdAt ? String(pPub.createdAt) : pInfo?.createdAt ? String(pInfo.createdAt) : now;
+    const ageVal = pInfo?.age && Number(pInfo.age) >= 18 ? Math.floor(Number(pInfo.age)) : null;
+    try {
+      db.prepare(
+        `INSERT OR IGNORE INTO profiles (
+          id, username, display_name, avatar_url, bio, gender, country, email, phone_number, phone_hash, age,
+          is_private, bubble_style, is_verified, is_online, last_seen, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+      ).run(
+        userId,
+        safeUsername,
+        String(pPub?.displayName || safeUsername).slice(0, 80),
+        pPub?.avatarUrl ? String(pPub.avatarUrl) : null,
+        pPub?.bio ? String(pPub.bio) : 'Hey there! I am using LiveConnect.',
+        pPub?.gender ? String(pPub.gender) : null,
+        pPub?.country ? String(pPub.country) : null,
+        email,
+        pInfo?.phoneNumber ? String(pInfo.phoneNumber) : null,
+        pInfo?.phoneHash ? String(pInfo.phoneHash) : null,
+        ageVal,
+        pPub?.isPrivate ? 1 : 0,
+        pPub?.bubbleStyle ? String(pPub.bubbleStyle) : 'classic_blue',
+        pPub?.isVerified || pInfo?.isVerified ? 1 : 0,
+        now,
+        createdAt,
+        now
+      );
+      changed = true;
+    } catch {}
+  } else if (localProfile?.id && (!localProfile.phone_number || !localProfile.age) && pInfo) {
+    try {
+      db.prepare(
+        `UPDATE profiles
+         SET phone_number = COALESCE(phone_number, ?),
+             phone_hash = COALESCE(phone_hash, ?),
+             age = COALESCE(age, ?),
+             updated_at = ?
+         WHERE id = ?`
+      ).run(
+        pInfo.phoneNumber ? String(pInfo.phoneNumber) : null,
+        pInfo.phoneHash ? String(pInfo.phoneHash) : null,
+        pInfo.age && Number(pInfo.age) >= 18 ? Math.floor(Number(pInfo.age)) : null,
+        now,
+        userId
+      );
+      changed = true;
+    } catch {}
+  }
+
+  return changed;
 }
 
 /**
@@ -503,6 +850,17 @@ export async function hydrateFromFirestoreIfEmpty(): Promise<void> {
           stmt.run(String(d.data.blockerId), String(d.data.blockedId), String(d.data.createdAt || new Date().toISOString()));
           restored++;
         }
+      }
+    }
+
+    const usersCount = Number((db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number })?.cnt || 0);
+    if (usersCount === 0) {
+      const pubDocs = await listFirestoreCollection('public_profiles');
+      for (const d of pubDocs) {
+        const uid = d.id;
+        if (!uid) continue;
+        const ok = await restoreUserAndProfileFromFirestore(uid, token);
+        if (ok) restored++;
       }
     }
 
